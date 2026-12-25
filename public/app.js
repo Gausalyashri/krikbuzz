@@ -40,6 +40,10 @@ $('#authForm').onsubmit = async e => {
 };
 const label = b => b.wicket ? 'W' : b.extra ? b.extra : b.bat;
 const rows = o => o.map(([a, b]) => `<div class="kv"><span>${esc(a)}</span><b>${esc(b)}</b></div>`).join('');
+const FLAG = {
+  India: '<svg class="flag" viewBox="0 0 30 20" aria-hidden="true"><rect width="30" height="6.7" fill="#FF9933"/><rect y="6.7" width="30" height="6.6" fill="#fff"/><rect y="13.3" width="30" height="6.7" fill="#138808"/><circle cx="15" cy="10" r="2.4" fill="none" stroke="#000080" stroke-width="1"/></svg>',
+  Australia: '<svg class="flag" viewBox="0 0 30 20" aria-hidden="true"><rect width="30" height="20" fill="#00008B"/><rect width="14" height="10" fill="#012169"/><path d="M0 0L14 10M14 0L0 10" stroke="#fff" stroke-width="1.6"/><path d="M7 0V10M0 5H14" stroke="#fff" stroke-width="2.5"/><path d="M7 0V10M0 5H14" stroke="#C8102E" stroke-width="1.4"/><circle cx="22" cy="5" r="1.1" fill="#fff"/><circle cx="25" cy="9" r="1" fill="#fff"/><circle cx="22" cy="14" r="1.2" fill="#fff"/><circle cx="18" cy="10" r="1" fill="#fff"/><circle cx="7" cy="15" r="1.6" fill="#fff"/></svg>'
+};
 
 function render() {
   const b = balls.at(-1); if (!b) return;
@@ -49,9 +53,9 @@ function render() {
   const ov = t => sc(t) ? `${sc(t).overs} ov` : '';
   const needText = s.target === null ? `${s.team} batting first` : s.done ? (s.runs >= s.target ? `${s.team} win!` : s.runs === s.target - 1 ? 'Match tied' : `${s.field} win by ${s.target - 1 - s.runs} runs`) : `${s.team} need ${s.need} runs from ${s.left} balls`;
   $('#need').textContent = needText;
-  $('#teams').innerHTML = ['India', 'Australia'].map((t, i) => `<div>${i ? '🇦🇺' : '🇮🇳'}<small>${t.toUpperCase()}</small>${show(t)}<small>${sc(t) ? sc(t).overs + ' OVERS' : ''}</small></div>`).join('<em>VS</em>');
+  $('#teams').innerHTML = ['India', 'Australia'].map(t => `<div>${FLAG[t]}<small>${t.toUpperCase()}</small>${show(t)}<small>${sc(t) ? sc(t).overs + ' OVERS' : ''}</small></div>`).join('<em>VS</em>');
   $('#summaryCard').innerHTML = `<div class="card-head"><h2>IND vs AUS</h2><span class="live-pill">● LIVE</span></div>` +
-    `<div class="sum-teams"><div class="sum-row"><span>🇮🇳 IND</span><b>${show('India')} <small>${ov('India')}</small></b></div><div class="sum-row"><span>🇦🇺 AUS</span><b>${show('Australia')} <small>${ov('Australia')}</small></b></div></div>` +
+    `<div class="sum-teams"><div class="sum-row"><span>${FLAG.India} IND</span><b>${show('India')} <small>${ov('India')}</small></b></div><div class="sum-row"><span>${FLAG.Australia} AUS</span><b>${show('Australia')} <small>${ov('Australia')}</small></b></div></div>` +
     `<p class="muted">${esc(needText)}</p>` +
     `<div class="sum-stats"><div><span>CRR</span><b>${s.rr}</b></div><div><span>RRR</span><b>${s.rrr ?? '–'}</b></div><div><span>Target</span><b>${s.target ?? '–'}</b></div></div>`;
   $('#feed').innerHTML = cur.slice(-40).reverse().map(x => `<li><span>${x.over}.${x.ball}</span><b class="n b${label(x)}">${label(x)}</b><span style="flex:1">${esc(x.commentary || (x.wicket ? 'Wicket!' : x.runs + ' run(s)'))}</span></li>`).join('');
