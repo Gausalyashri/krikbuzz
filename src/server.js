@@ -39,7 +39,16 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   async function limit(key, max, ms) {
     const now = Date.now();
     if (redis) {
-      const res = await redis.multi().zremrangebyscore(key, 0, now - ms).zadd(key, now, randomUUID()).zcard(key).pexpire(key, ms).exec();
+      let res;
+      try {
+        res = await redis.multi().zremrangebyscore(key, 0, now - ms).zadd(key, now, randomUUID()).zcard(key).pexpire(key, ms).exec();
+      } catch (e) {
+        console.error('Redis rate-limit error:', e.message);
+        throw fail(503, 'Service temporarily unavailable');
+      }
+      if (!Array.isArray(res) || res.some(r => r && r[0])) {
+        throw fail(503, 'Service temporarily unavailable');
+      }
       if (res[2][1] > max) throw fail(429, 'Too many requests, wait a few seconds');
     } else {
       if (mem.size > 1000) for (const [k, v] of mem) if (!v.length || v[v.length - 1] <= now - 60000) mem.delete(k);
@@ -68,19 +77,47 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   const publish = m => {
     const raw = JSON.stringify(m);
     if (!redis) return deliver(raw);
-    return redis.publish('live', raw).catch(e => { console.error('Redis publish failed:', e.message); deliver(raw); });
+    return redis.publish('live', raw).catch(e => {
+      console.error('Redis publish failed:', e.message);
+    });
   };
 
   wss.on('connection', async (ws, req) => {
     const u = new URL(req.url, 'http://x');
     if (u.searchParams.get('matchId') !== M) return ws.close(1008, 'unknown match');
+    const rawSince = u.searchParams.get('since');
+    if (rawSince !== null && rawSince !== '' && (!/^\d+$/.test(rawSince) || !Number.isSafeInteger(Number(rawSince)))) {
+      return ws.close(1008, 'invalid since cursor');
+    }
+    const token = u.searchParams.get('token') || (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (token) {
+      try { ws.user = jwt.verify(token, secret); }
+      catch { return ws.close(1008, 'invalid token'); }
+    }
     ws.matchId = M;
     ws.alive = true; ws.on('pong', () => ws.alive = true); ws.on('error', () => {});
     ws.queue = []; // hold live messages while history is read, so nothing falls in the gap
     try {
-      let seen = Math.max(0, Number(u.searchParams.get('since')) || 0);
-      for (const b of await since(seen)) { ws.send(JSON.stringify(b)); seen = b.seq; }
-      for (const m of ws.queue) if (m.type !== 'ball' || m.seq > seen) ws.send(JSON.stringify(m));
+      let seen = rawSince ? Number(rawSince) : 0;
+      if (seen === 0) {
+        const batch = await since(0);
+        for (const b of batch) {
+          if (ws.readyState !== 1) return;
+          ws.send(JSON.stringify(b)); seen = b.seq;
+        }
+      } else {
+        while (ws.readyState === 1) {
+          const batch = await since(seen);
+          if (!batch.length) break;
+          for (const b of batch) {
+            if (ws.readyState !== 1) return;
+            if (ws.bufferedAmount > 1e6) return ws.terminate();
+            ws.send(JSON.stringify(b)); seen = b.seq;
+          }
+          if (batch.length < 300) break;
+        }
+      }
+      for (const m of ws.queue || []) if (m.type !== 'ball' || m.seq > seen) ws.send(JSON.stringify(m));
       ws.queue = null;
     } catch { ws.close(1011); }
   });
@@ -89,23 +126,33 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   async function patch(seq, extra) {
     await db.query('UPDATE balls SET data=data || $3::jsonb WHERE match_id=$1 AND seq=$2', [M, seq, JSON.stringify(extra)]);
   }
+  let stopped = false;
   async function bowl() {
+    if (stopped) return null;
     const prev = await last();
     let g = prev?.game || 1, inn = prev?.innings || 1;
     if (prev?.score.done) { if (inn === 1) inn = 2; else { g++; inn = 1; } }
     const q = 'SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=$3 ORDER BY seq';
     const balls = (await rows(q, [M, g, inn])).map(r => r.data);
     const target = inn === 2 ? game.card((await rows(q, [M, g, 1])).map(r => r.data), 1).runs + 1 : null;
-    const b = { type: 'ball', seq: (prev?.seq || 0) + 1, game: g, innings: inn, ...game.nextBall(balls, inn), at: Date.now() };
+    const b = { type: 'ball', seq: (prev?.seq || 0) + 1, game: g, innings: inn, ...game.nextBall(balls, inn, Math.random, target), at: Date.now() };
     const all = [...balls, b];
     b.score = game.card(all, inn, target);
-    await db.query('INSERT INTO balls VALUES($1,$2,$3,$4,$5,$6)', [M, b.seq, g, inn, b.over, JSON.stringify(b)]);
-    publish(b);
-    if (b.score.done || (!b.extra && b.score.legal % 6 === 0)) {
-      const actual = game.bucketOf(all.filter(x => x.over === b.over).reduce((n, x) => n + x.runs, 0));
-      await db.query('UPDATE predictions SET points=CASE WHEN bucket=$5 THEN 10 WHEN abs(bucket-$5)=1 THEN 3 ELSE 0 END WHERE match_id=$1 AND game=$2 AND innings=$3 AND over_no=$4 AND points IS NULL', [M, g, inn, b.over, actual]);
-      publish({ type: 'leaderboard' });
+    const settle = b.score.done || (!b.extra && b.score.legal % 6 === 0);
+    await db.query('BEGIN');
+    try {
+      await db.query('INSERT INTO balls VALUES($1,$2,$3,$4,$5,$6)', [M, b.seq, g, inn, b.over, JSON.stringify(b)]);
+      if (settle) {
+        const actual = game.bucketOf(all.filter(x => x.over === b.over).reduce((n, x) => n + x.runs, 0));
+        await db.query('UPDATE predictions SET points=CASE WHEN bucket=$5 THEN 10 WHEN abs(bucket-$5)=1 THEN 3 ELSE 0 END WHERE match_id=$1 AND game=$2 AND innings=$3 AND over_no=$4 AND points IS NULL', [M, g, inn, b.over, actual]);
+      }
+      await db.query('COMMIT');
+    } catch (e) {
+      await db.query('ROLLBACK').catch(() => {});
+      throw e;
     }
+    publish(b);
+    if (settle) publish({ type: 'leaderboard' });
     // AI & Web Push run after the ball is already out, so they can never delay the feed.
     ai.commentary(b).then(async text => { await patch(b.seq, { commentary: text }); publish({ type: 'commentary', seq: b.seq, text }); }).catch(console.error);
     if (b.wicket) sendWicketPush(b).catch(console.error);
@@ -121,7 +168,6 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     })));
   }
   let chain = Promise.resolve();
-  const step = () => (chain = chain.catch(() => {}).then(bowl));
   const me = randomUUID();
   const RENEW_LOCK = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('pexpire',KEYS[1],ARGV[2]) else return 0 end";
   const RELEASE_LOCK = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end";
@@ -130,10 +176,18 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     if (await redis.set('sim:lock', me, 'PX', 8000, 'NX')) return true;
     return (await redis.eval(RENEW_LOCK, 1, 'sim:lock', me, 8000)) === 1;
   }
+  const step = () => (chain = chain.catch(() => {}).then(async () => {
+    if (stopped) return null;
+    if (!redis) return bowl();
+    const ok = await redis.set('sim:step', me, 'PX', 2000, 'NX');
+    if (!ok) throw fail(409, 'Simulation step already in progress');
+    try { return await bowl(); }
+    finally { await redis.eval(RELEASE_LOCK, 1, 'sim:step', me).catch(() => {}); }
+  }));
   let busy = false;
   const timer = tickMs && setInterval(async () => {
-    if (busy) return; busy = true;
-    try { if (await leader()) await step(); } catch (e) { console.error('Simulator tick error:', e.message); } finally { busy = false; }
+    if (busy || stopped) return; busy = true;
+    try { if (await leader()) await step(); } catch (e) { if (e.status !== 409) console.error('Simulator tick error:', e.message); } finally { busy = false; }
   }, tickMs);
 
   app.set('trust proxy', 1);
@@ -157,10 +211,13 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     catch { res.status(503).json({ status: 'error' }); }
   });
   app.get('/api/push/public-key', (_, res) => res.json({ publicKey: vapidKeys.publicKey }));
+  const b64url = v => typeof v === 'string' && /^[A-Za-z0-9\-_]+=*$/.test(v) && v.length >= 16 && v.length <= 200;
   app.post('/api/push/subscribe', h(async (req, res) => {
     await limit('push:' + req.ip, 10, 60000);
     const { endpoint, keys } = req.body || {};
-    if (typeof endpoint !== 'string' || !/^https?:\/\//.test(endpoint) || typeof keys?.p256dh !== 'string' || typeof keys?.auth !== 'string') {
+    let parsed;
+    try { parsed = new URL(endpoint); } catch { throw fail(400, 'Invalid push subscription'); }
+    if (parsed.protocol !== 'https:' || !b64url(keys?.p256dh) || !b64url(keys?.auth)) {
       throw fail(400, 'Invalid push subscription');
     }
     await db.query('INSERT INTO push_subscriptions(endpoint,keys,created_at) VALUES($1,$2,$3) ON CONFLICT(endpoint) DO UPDATE SET keys=$2,created_at=$3', [endpoint, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth }), Date.now()]);
@@ -177,8 +234,10 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   }));
   app.post('/api/auth/login', h(async req => {
     await limit('auth:' + req.ip, 20, 60000);
-    const [u] = await rows('SELECT * FROM users WHERE email=$1', [String(req.body.email).toLowerCase()]);
-    if (!u || !await bcrypt.compare(String(req.body.password), u.hash)) throw fail(401, 'Wrong email or password');
+    const email = str(req.body.email, 5, 100, 'email').toLowerCase();
+    const password = str(req.body.password, 1, 72, 'password');
+    const [u] = await rows('SELECT * FROM users WHERE email=$1', [email]);
+    if (!u || !await bcrypt.compare(password, u.hash)) throw fail(401, 'Wrong email or password');
     return session(u);
   }));
   const info = { id: M, title: 'India vs Australia', series: 'T20 demo final', status: 'live' };
@@ -221,20 +280,13 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     }
     return { answer: await ai.ask(str(req.body.question, 2, 200, 'question'), b?.score, { lastBall: b, firstInnings: first }) };
   }));
-  app.post('/api/matches/:id/simulate', auth('admin'), h(async () => {
-    if (redis) {
-      const ok = await redis.set('sim:step', me, 'PX', 2000, 'NX');
-      if (!ok) throw fail(409, 'Simulation step already in progress');
-      try { return { ball: await step() }; }
-      finally { await redis.eval(RELEASE_LOCK, 1, 'sim:step', me).catch(() => {}); }
-    }
-    return { ball: await step() };
-  }));
+  app.post('/api/matches/:id/simulate', auth('admin'), h(async () => ({ ball: await step() })));
   app.use((e, _req, res, _next) => {
     if (!e.status) console.error(e);
     res.status(e.status || 500).json({ error: e.status ? e.message : 'Something went wrong' });
   });
   return { server, step, close: async ({ closeDb = false } = {}) => {
+    stopped = true;
     clearInterval(timer); clearInterval(beat);
     if (redis) await redis.eval(RELEASE_LOCK, 1, 'sim:lock', me).catch(() => {});
     wss.clients.forEach(w => w.terminate());
@@ -242,6 +294,6 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     await chain.catch(() => {});
     await new Promise(r => server.close(r));
     await Promise.allSettled([sub?.quit?.(), redis?.quit?.()]);
-    if (closeDb) await (db.end?.() || db.close?.());
+    if (closeDb) try { await (db.end?.() || db.close?.()); } catch (e) { console.error('DB close error:', e.message); }
   } };
 }

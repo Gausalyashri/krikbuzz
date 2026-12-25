@@ -73,7 +73,8 @@ test('contract', async () => {
   assert.equal(pk[0], 200);
   assert.ok(pk[1].publicKey.length > 20);
   assert.equal((await call('/push/subscribe', { endpoint: 'invalid' }))[0], 400);
-  assert.equal((await call('/push/subscribe', { endpoint: 'https://push.example/sub/1', keys: { p256dh: 'k1', auth: 'a1' } }))[0], 201);
+  assert.equal((await call('/push/subscribe', { endpoint: 'http://push.example/sub/1', keys: { p256dh: 'k'.repeat(24), auth: 'a'.repeat(24) } }))[0], 400);
+  assert.equal((await call('/push/subscribe', { endpoint: 'https://push.example/sub/1', keys: { p256dh: 'k'.repeat(24), auth: 'a'.repeat(24) } }))[0], 201);
   ws.close(); await app.close();
 });
 
@@ -135,17 +136,36 @@ test('game engine: strike rotation, bowler max 4 overs, invalid data, and match 
     { runs: 1, bat: 1, extra: null, wicket: false, bowler: 'W. Frost' }, // K. Verma -> S. Nair
     { runs: 2, bat: 2, extra: null, wicket: false, bowler: 'W. Frost' }, // S. Nair stays
     { runs: 1, bat: 0, extra: 'wd', wicket: false, bowler: 'W. Frost' }, // wide, no strike change, not legal
-    { runs: 1, bat: 0, extra: 'nb', wicket: false, bowler: 'W. Frost' }, // no-ball, not legal
+    { runs: 1, bat: 0, extra: 'nb', wicket: false, bowler: 'W. Frost' }, // no-ball, not legal, not ball faced
     { runs: 2, bat: 0, extra: 'wd', wicket: false, bowler: 'W. Frost' }, // wide + 1 run -> rotates to K. Verma
-    null, // invalid entry ignored
-    { runs: 0, bat: 0, extra: null, wicket: true, bowler: 'W. Frost' }, // K. Verma out, A. Rao enters
+    { runs: 0, bat: 0, extra: null, wicket: true, bowler: 'W. Frost' }, // K. Verma out (bowler wicket), A. Rao enters
+    { runs: 0, bat: 0, extra: null, wicket: true, dismissal: 'run_out', bowler: 'W. Frost' }, // A. Rao run out (not bowler wicket)
   ];
   const c = card(seq, 1);
   assert.equal(c.runs, 7);
-  assert.equal(c.wickets, 1);
-  assert.equal(c.overs, '0.3');
-  assert.equal(c.striker, 'A. Rao');
+  assert.equal(c.wickets, 2);
+  assert.equal(c.bowlers['W. Frost'].w, 1);
+  assert.equal(c.overs, '0.4');
+  assert.equal(c.batters['K. Verma'].b, 2); // 1st legal ball + dismissal ball; no-ball not counted
+  assert.equal(c.batters['S. Nair'].b, 1); // no-ball and wides did not count as balls faced
   assert.equal(c.batters['K. Verma'].out, true);
+  assert.equal(c.batters['A. Rao'].out, true);
+
+  // Reject malformed deliveries and invalid innings
+  assert.throws(() => card([null], 1), /Invalid delivery/);
+  assert.throws(() => card([{ runs: 1, bat: 4 }], 1), /Invalid runs/);
+  assert.throws(() => card([{ runs: 1, bat: 0, extra: 'bye' }], 1), /Invalid extra/);
+  assert.throws(() => card([], 3), /Innings must be 1 or 2/);
+
+  // Second innings stops immediately when target is reached
+  const chaseBalls = [
+    { runs: 6, bat: 6, extra: null, wicket: false, bowler: 'K. Verma' },
+    { runs: 4, bat: 4, extra: null, wicket: false, bowler: 'K. Verma' },
+  ];
+  const chased = card(chaseBalls, 2, 5);
+  assert.equal(chased.runs, 6);
+  assert.equal(chased.done, true);
+  assert.throws(() => nextBall(chaseBalls, 2, () => 0.5, 5), /complete/);
 
   // Full 20-over innings with no wickets: every bowler bowls at most 4 overs
   const balls = [];
@@ -257,4 +277,78 @@ test('auth edge cases, leaderboard tie-breaking, and Redis leader lock coordinat
   ws.on('message', d => { const m = JSON.parse(d); if (m.type === 'ball') got.push(m.seq); });
   await waitFor(() => got.length === 1);
   assert.deepEqual(got, [1]);
+
+  // Invalid WS cursor & invalid WS token rejected
+  const badCursor = new WebSocket(`ws://${base}/ws?matchId=demo&since=-5`);
+  const badCursorCode = await new Promise(r => badCursor.on('close', r));
+  assert.equal(badCursorCode, 1008);
+  const badToken = new WebSocket(`ws://${base}/ws?matchId=demo&since=0&token=invalid`);
+  const badTokenCode = await new Promise(r => badToken.on('close', r));
+  assert.equal(badTokenCode, 1008);
+});
+
+test('WS replay beyond 300 balls, partial summary, moderation false positives, and Redis failure handling', async t => {
+  // Partial summary (batting only / bowling only)
+  const pSum = await summary({ team: 'India', runs: 4, wickets: 0, overs: '0.1', batters: { 'K. Verma': { r: 4, b: 1, fours: 1, sixes: 0, out: false } }, bowlers: {} });
+  assert.equal(pSum.highlights.length, 3);
+  assert.match(pSum.highlights[1], /K\. Verma/);
+  assert.match(pSum.highlights[2], /No bowling/);
+
+  // Moderation false positive & disguised abuse
+  assert.equal(await abusive('die-hard India fan!'), false);
+  assert.equal(await abusive('f*ck that'), true);
+
+  // Unexpected LLM moderation response respects fallback
+  const origFetch = global.fetch, origKey = process.env.LLM_API_KEY, origStrict = process.env.LLM_STRICT_MODERATION;
+  process.env.LLM_API_KEY = 'test-key';
+  global.fetch = async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: 'MAYBE' } }] }) });
+  try {
+    process.env.LLM_STRICT_MODERATION = 'false';
+    assert.equal(await abusive('great shot'), false);
+    process.env.LLM_STRICT_MODERATION = 'true';
+    assert.equal(await abusive('great shot'), true);
+  } finally {
+    global.fetch = origFetch;
+    if (origKey === undefined) delete process.env.LLM_API_KEY; else process.env.LLM_API_KEY = origKey;
+    if (origStrict === undefined) delete process.env.LLM_STRICT_MODERATION; else process.env.LLM_STRICT_MODERATION = origStrict;
+  }
+
+  // Redis rate-limiter failure fails closed with 503
+  const failingRedis = {
+    on() {},
+    async subscribe() {},
+    async quit() { throw new Error('redis close fail'); },
+    async publish() { throw new Error('redis publish fail'); },
+    async set() { return 'OK'; },
+    async eval() { return 1; },
+    multi() {
+      const m = { zremrangebyscore: () => m, zadd: () => m, zcard: () => m, pexpire: () => m, async exec() { throw new Error('down'); } };
+      return m;
+    }
+  };
+  const dbFail = new PGlite();
+  const appFail = await createServer({ db: dbFail, redis: failingRedis, sub: failingRedis, secret: 's', tickMs: 0 });
+  t.after(() => appFail.close({ closeDb: true }));
+  await new Promise(r => appFail.server.listen(0, r));
+  const fRes = await fetch(`http://127.0.0.1:${appFail.server.address().port}/api/auth/login`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'a@b.com', password: 'pw' })
+  });
+  assert.equal(fRes.status, 503);
+
+  // WS replay beyond 300 balls
+  const db350 = new PGlite();
+  const app350 = await createServer({ db: db350, secret: 's', tickMs: 0 });
+  t.after(() => app350.close({ closeDb: true }));
+  for (let seq = 1; seq <= 320; seq++) {
+    const b = { type: 'ball', seq, game: 1, innings: 1, over: Math.floor((seq - 1) / 6) + 1, ball: ((seq - 1) % 6) + 1, runs: 0, bat: 0, extra: null, wicket: false, batter: 'K. Verma', bowler: 'W. Frost', at: Date.now(), score: { runs: 0, wickets: 0, legal: seq, overs: '0.0', done: false } };
+    await db350.query('INSERT INTO balls VALUES($1,$2,$3,$4,$5,$6)', ['demo', seq, 1, 1, b.over, JSON.stringify(b)]);
+  }
+  await new Promise(r => app350.server.listen(0, r));
+  const replayed = [];
+  const ws350 = new WebSocket(`ws://127.0.0.1:${app350.server.address().port}/ws?matchId=demo&since=1`);
+  t.after(() => ws350.close());
+  ws350.on('message', d => { const m = JSON.parse(d); if (m.type === 'ball') replayed.push(m.seq); });
+  await waitFor(() => replayed.length === 319, 5000, 'expected 319 replayed balls');
+  assert.equal(replayed[0], 2);
+  assert.equal(replayed.at(-1), 320);
 });

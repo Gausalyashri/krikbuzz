@@ -5,13 +5,21 @@ export const TEAMS = {
 export const side = inn => inn === 1 ? ['India','Australia'] : ['Australia','India'];
 
 export function card(balls, inn, target = null) {
+  if (inn !== 1 && inn !== 2) throw new RangeError('Innings must be 1 or 2');
+  if (target !== null && (!Number.isInteger(target) || target < 1)) throw new RangeError('Target must be a positive integer');
   const [bat, field] = side(inn), batters = {}, bowlers = {};
   let runs = 0, wickets = 0, legal = 0, crease = [0, 1], next = 2;
   for (const b of Array.isArray(balls) ? balls : []) {
-    if (!b || typeof b !== 'object') continue;
+    if (!b || typeof b !== 'object' || Array.isArray(b)) throw new TypeError('Invalid delivery');
+    const bRuns = b.runs, bBat = b.bat ?? 0;
+    if (!Number.isInteger(bRuns) || bRuns < 0 || !Number.isInteger(bBat) || bBat < 0 || bBat > bRuns) {
+      throw new RangeError('Invalid runs on delivery');
+    }
+    if (b.extra != null && b.extra !== 'wd' && b.extra !== 'nb') throw new RangeError('Invalid extra type');
+    if (b.wicket != null && typeof b.wicket !== 'boolean') throw new TypeError('Invalid wicket flag');
+    if (b.bowler != null && (typeof b.bowler !== 'string' || !b.bowler.trim())) throw new TypeError('Invalid bowler');
     if (wickets >= 10 || legal >= 120 || (target !== null && runs >= target)) break;
-    const bRuns = Number(b.runs) || 0, bBat = Number(b.bat) || 0;
-    const extra = b.extra === 'wd' || b.extra === 'nb' ? b.extra : null;
+    const extra = b.extra || null;
     const strikerName = TEAMS[bat]?.[crease[0]];
     if (!strikerName) break;
     const s = batters[strikerName] ??= { r: 0, b: 0, fours: 0, sixes: 0, out: false };
@@ -19,10 +27,13 @@ export function card(balls, inn, target = null) {
     runs += bRuns; w.r += bRuns; s.r += bBat;
     if (bBat === 4) s.fours++;
     if (bBat === 6) s.sixes++;
-    if (extra !== 'wd') s.b++;
-    if (!extra) { legal++; w.b++; }
-    if (b.wicket) { wickets++; w.w++; s.out = true; crease[0] = next++; }
-    else if (bBat % 2 || (extra === 'wd' && (bRuns - 1) % 2 === 1)) crease.reverse();
+    if (!extra) { s.b++; legal++; w.b++; }
+    if (b.wicket) {
+      wickets++;
+      if (b.dismissal !== 'run_out') w.w++;
+      s.out = true;
+      crease[0] = next++;
+    } else if (bBat % 2 || (extra === 'wd' && (bRuns - 1) % 2 === 1)) crease.reverse();
     if (!extra && legal % 6 === 0) crease.reverse();
   }
   const done = wickets >= 10 || legal >= 120 || (target !== null && runs >= target);
@@ -33,8 +44,8 @@ export function card(balls, inn, target = null) {
     batters, bowlers, striker: TEAMS[bat]?.[crease[0]] || null, done };
 }
 
-export function nextBall(prev, inn, rnd = Math.random) {
-  const c = card(prev, inn), x = rnd();
+export function nextBall(prev, inn, rnd = Math.random, target = null) {
+  const c = card(prev, inn, target), x = rnd();
   if (c.done) throw new Error('Innings already complete');
   const over = Math.floor(c.legal / 6) + 1;
   const b = { over, ball: c.legal % 6 + 1, runs: 0, bat: 0, extra: null, wicket: false,
