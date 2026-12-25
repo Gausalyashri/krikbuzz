@@ -1,0 +1,155 @@
+const $ = s => document.querySelector(s), API = '/api/matches/demo';
+const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const load = k => { try { return JSON.parse(localStorage[k]); } catch { return null; } };
+let user = load('user'), balls = [], since = 0, open, ws, tab = 'Scorecard', retry = 1000;
+
+async function api(path, body) {
+  const r = await fetch(path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body),
+    headers: { 'content-type': 'application/json', ...(user && { authorization: 'Bearer ' + user.token }) } });
+  const d = await r.json();
+  if (r.status === 401 && user && !path.includes('/auth/')) setUser(null);
+  if (!r.ok) throw Error(d.error);
+  return d;
+}
+const fly = () => { const b = $('#ball'); b.classList.remove('fly'); void b.offsetWidth; b.classList.add('fly'); };
+['Live', 'Commentary', 'Predictions', 'Leaderboard', 'Chat', 'Ask'].forEach(n => {
+  const b = document.createElement('button'), v = n.toLowerCase();
+  b.textContent = n; b.setAttribute('aria-current', v === 'live');
+  b.onclick = () => {
+    document.body.dataset.v = v;
+    document.querySelectorAll('nav button').forEach(x => x.setAttribute('aria-current', x === b));
+    document.querySelectorAll('.p').forEach(p => p.classList.toggle('shown', (p.dataset.s || '').includes(v)));
+    fly();
+  };
+  $('nav').append(b);
+});
+function setUser(u) {
+  user = u;
+  try { u ? localStorage.user = JSON.stringify(u) : localStorage.removeItem('user'); } catch {}
+  $('#user').textContent = u ? `${u.user.name} (log out)` : 'Log in';
+  $('#bowl').hidden = u?.user.role !== 'admin';
+  board();
+}
+const need = () => { if (user) return true; $('#auth').showModal(); return false; };
+$('#user').onclick = () => user ? setUser(null) : $('#auth').showModal();
+$('#close').onclick = () => $('#auth').close();
+$('#authForm').onsubmit = async e => {
+  e.preventDefault();
+  try { setUser(await api('/api/auth/' + e.submitter.value, Object.fromEntries(new FormData(e.target)))); $('#auth').close(); $('#authErr').textContent = ''; }
+  catch (x) { $('#authErr').textContent = x.message; }
+};
+const label = b => b.wicket ? 'W' : b.extra ? b.extra : b.bat;
+const rows = o => o.map(([a, b]) => `<div class="kv"><span>${esc(a)}</span><b>${esc(b)}</b></div>`).join('');
+
+function render() {
+  const b = balls.at(-1); if (!b) return;
+  const s = b.score, cur = balls.filter(x => x.innings === b.innings), first = balls.filter(x => x.innings === 1).at(-1)?.score;
+  const sc = t => s.team === t ? s : b.innings === 2 ? first : null;
+  const show = t => sc(t) ? `${sc(t).runs}/${sc(t).wickets}` : 'Yet to bat';
+  const needText = s.target === null ? `${s.team} batting first` : s.done ? (s.runs >= s.target ? `${s.team} win!` : s.runs === s.target - 1 ? 'Match tied' : `${s.field} win by ${s.target - 1 - s.runs} runs`) : `${s.team} need ${s.need} runs from ${s.left} balls`;
+  $('#need').textContent = needText;
+  $('#teams').innerHTML = ['India', 'Australia'].map((t, i) => `<div>${i ? '🇦🇺' : '🇮🇳'}<small>${t}</small>${show(t)}<small>${sc(t) ? sc(t).overs + ' overs' : ''}</small></div>`).join('<em>VS</em>');
+  $('#summaryCard').innerHTML = `<h2>IND vs AUS · Live</h2>` + rows([['India', show('India')], ['Australia', show('Australia')], ['Overs', s.overs], ['Run rate', s.rr], ['Required rate', s.rrr ?? '–'], ['Target', s.target ?? '–']]) + `<p>${esc(needText)}</p>`;
+  $('#feed').innerHTML = cur.slice(-40).reverse().map(x => `<li><span>${x.over}.${x.ball}</span><b class="n b${label(x)}">${label(x)}</b><span style="flex:1">${esc(x.commentary || (x.wicket ? 'Wicket!' : x.runs + ' run(s)'))}</span></li>`).join('');
+  $('#line').textContent = b.summary?.text || b.commentary || '';
+  $('#count').textContent = `● Live · Ball ${s.legal} of 120`;
+  const names = ['Scorecard', 'Key stats', 'Partnerships', 'Manhattan', 'Summary'];
+  $('#tabs').innerHTML = names.map(n => `<button role="tab" aria-selected="${n === tab}">${n}</button>`).join('');
+  document.querySelectorAll('#tabs button').forEach(x => x.onclick = () => { tab = x.textContent; render(); });
+  const bats = Object.entries(s.batters), bowl = Object.entries(s.bowlers);
+  let html = rows([...bats.map(([n, p]) => [n + (p.out ? ' (out)' : ''), `${p.r} (${p.b})`]), ...bowl.map(([n, w]) => [n + ' bowling', `${w.w}/${w.r} (${Math.floor(w.b / 6)}.${w.b % 6})`])]);
+  if (tab === 'Key stats') html = rows([['Fours', bats.reduce((n, [, p]) => n + p.fours, 0)], ['Sixes', bats.reduce((n, [, p]) => n + p.sixes, 0)], ['Dot balls', cur.filter(x => !x.runs).length], ['Extras', cur.filter(x => x.extra).length], ['Run rate', s.rr]]);
+  if (tab === 'Partnerships') { let r = 0, i = 1; const out = []; for (const x of cur) { r += x.runs; if (x.wicket) { out.push([`Wicket ${i++}`, r]); r = 0; } } html = rows([...out, ['Current', r]]); }
+  if (tab === 'Manhattan') { const o = []; cur.forEach(x => o[x.over - 1] = (o[x.over - 1] || 0) + x.runs); html = `<div class="bars" role="img" aria-label="Runs per over: ${o.join(', ')}">${o.map(r => `<i title="${r} runs" style="height:${Math.min(r * 4, 100)}%"></i>`).join('')}</div>`; }
+  if (tab === 'Summary') { const sum = balls.filter(x => x.summary).at(-1)?.summary; html = sum ? `<p>${esc(sum.text)}</p><ul>${sum.highlights.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : '<p>The summary appears when an innings ends.</p>'; }
+  if (tab === 'Scorecard') html += `<div class="gauge" style="--v:${Math.min(s.rr * 15, 180)}" role="img" aria-label="Run rate ${s.rr}"><b>${s.rr}</b></div>`;
+  $('#tabBody').innerHTML = html;
+}
+function predictions() {
+  const last = balls.at(-1);
+  if (last) {
+    const inn = last.innings, game = last.game;
+    open = !last.score.done && last.over < 20 ? { game, innings: inn, over: last.over + 1 } : inn === 1 ? { game, innings: 2, over: 1 } : { game: game + 1, innings: 1, over: 1 };
+  }
+  if (!open) return;
+  $('#openText').textContent = `Innings ${open.innings}, over ${open.over}. Locks when it starts.`;
+  const key = `${open.game}.${open.innings}.${open.over}`;
+  if ($('#buckets').dataset.key === key) return;
+  $('#buckets').dataset.key = key; $('#buckets').innerHTML = '';
+  for (const bucket of ['0-5', '6-10', '11+']) {
+    const el = document.createElement('button'); el.textContent = bucket;
+    el.onclick = async () => {
+      if (!need()) return;
+      try { await api(API + '/predictions', { ...open, bucket }); el.setAttribute('aria-pressed', true); } catch (x) { $('#openText').textContent = x.message; }
+    };
+    $('#buckets').append(el);
+  }
+}
+async function board() {
+  try {
+    const { leaderboard } = await api(API + '/leaderboard');
+    $('#board').innerHTML = leaderboard.map((p, i) => `<li class="${p.userId === user?.user.id ? 'me' : ''}"><span>${i + 1}. ${esc(p.name)}</span><b>${p.points} pts</b></li>`).join('') || '<li>No predictions yet. Be the first.</li>';
+  } catch { $('#board').innerHTML = '<li>Leaderboard unavailable. It will retry after the over.</li>'; }
+}
+function chat(m) {
+  const list = $('#chat'); if (!list.dataset.has) { list.innerHTML = ''; list.dataset.has = 1; }
+  list.insertAdjacentHTML('beforeend', `<li><span><b>${esc(m.name)}</b> ${esc(m.text)}</span></li>`);
+  while (list.children.length > 60) list.firstChild.remove();
+  list.scrollTop = list.scrollHeight;
+}
+function connect() {
+  const seq = balls.at(-1)?.seq ?? since;
+  ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?matchId=demo&since=${seq}`);
+  ws.onopen = () => { retry = 1000; $('#status').textContent = ''; };
+  ws.onclose = () => { $('#status').textContent = 'Reconnecting. Missed balls will be replayed.'; setTimeout(connect, retry); retry = Math.min(retry * 2, 10000); };
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data), prev = balls.at(-1);
+    if (m.type === 'ball') {
+      if (prev && m.seq <= prev.seq) return;
+      if (prev && m.seq > prev.seq + 1) return ws.close(); // gap: reconnect and replay
+      if (prev && m.game !== prev.game) balls = [];
+      balls.push(m);
+      if (m.wicket && Date.now() - m.at < 5000) { fly(); if (window.Notification?.permission === 'granted') navigator.serviceWorker.ready.then(r => r.showNotification('Wicket!', { body: `${m.batter} is out. ${m.score.runs}/${m.score.wickets}` })); }
+      try { localStorage.balls = JSON.stringify(balls.slice(-260)); } catch {}
+      render(); predictions();
+    } else if (m.type === 'commentary' || m.type === 'summary') {
+      const b = m.type === 'commentary' ? balls.find(x => x.seq === m.seq) : balls.at(-1);
+      if (b) { if (m.type === 'commentary') b.commentary = m.text; else b.summary = m; render(); }
+    } else if (m.type === 'chat') chat(m); else if (m.type === 'leaderboard') board();
+  };
+}
+for (const [id, path, key] of [['#chatForm', '/chat', 'text'], ['#askForm', '/ask', 'question']]) $(id).onsubmit = async e => {
+  e.preventDefault(); if (!need()) return;
+  const input = e.target.elements.t, out = $('#answer');
+  if (key === 'question') out.textContent = 'Checking the match data…';
+  try { const r = await api(API + path, { [key]: input.value }); if (r.answer) out.textContent = r.answer; else { input.value = ''; input.placeholder = 'Type a message…'; } }
+  catch (x) { if (key === 'question') out.textContent = x.message; else { input.value = ''; input.placeholder = x.message; } }
+};
+const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
+$('#mic').hidden = !Speech;
+$('#mic').onclick = () => { const r = new Speech(); r.lang = 'en-IN'; r.onresult = e => { $('#askForm').elements.t.value = e.results[0][0].transcript; $('#askForm').requestSubmit(); }; r.start(); };
+const b64ToU8 = s => Uint8Array.from(atob((s + '='.repeat((4 - s.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+$('#bell').onclick = async () => {
+  if (!window.Notification) return ($('#bell').textContent = 'Alerts unsupported');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') return ($('#bell').textContent = 'Alerts blocked');
+  try {
+    const reg = await navigator.serviceWorker?.ready;
+    if (reg?.pushManager) {
+      const { publicKey } = await api('/api/push/public-key');
+      const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(publicKey) });
+      await api('/api/push/subscribe', sub.toJSON());
+    }
+    $('#bell').textContent = 'Alerts on';
+  } catch { $('#bell').textContent = 'Alerts on (local)'; }
+};
+$('#bowl').onclick = () => api(API + '/simulate', {}).catch(x => $('#status').textContent = x.message);
+const img = new Image(); img.onload = () => $('#hero').classList.add('photo'); img.src = 'stadium.jpg';
+navigator.serviceWorker?.register('sw.js');
+(async function start() {
+  try { const d = await api(API); balls = []; since = d.since; open = d.open; d.chat.forEach(chat); setUser(user); predictions(); connect(); }
+  catch {
+    balls = load('balls') || []; render();
+    $('#status').textContent = 'Offline. Showing the last saved scorecard.'; setTimeout(start, 5000);
+  }
+})();
