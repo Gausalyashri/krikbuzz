@@ -20,7 +20,6 @@ NAV.forEach(([n, ic]) => {
     document.body.dataset.v = v;
     document.querySelectorAll('nav button').forEach(x => x.setAttribute('aria-current', x === b));
     document.querySelectorAll('.p').forEach(p => p.classList.toggle('shown', (p.dataset.s || '').includes(v)));
-    fly();
   };
   $('nav').append(b);
 });
