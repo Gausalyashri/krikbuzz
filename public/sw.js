@@ -1,4 +1,4 @@
-const SHELL = ['/', '/style.css', '/app.js', '/manifest.json', '/icon.svg'];
+const SHELL = ['/', '/style.css', '/app.js', '/manifest.json', '/icon.svg', '/stadium.jpg'];
 self.addEventListener('install', e => e.waitUntil(caches.open('kb1').then(c => c.addAll(SHELL))));
 self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET' || new URL(e.request.url).pathname.startsWith('/api')) return;

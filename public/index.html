@@ -1,24 +1,106 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Krikbuzz Live</title>
-<link rel="manifest" href="manifest.json"><meta name="theme-color" content="#06122b"><link rel="stylesheet" href="style.css"></head><body data-v="live">
-<header><b class="logo"><i></i><span>Krikbuzz <em>Live</em><small>Feel the match. Live!</small></span></b>
-<nav aria-label="Sections"></nav><button id="user">Log in</button></header>
-<p id="status" role="status">Connecting…</p>
-<main>
-<div class="col l"><section class="p" data-s="live" id="summaryCard"></section>
-<section class="p" data-s="live commentary"><h2>Ball by ball</h2><ol id="feed"><li>Waiting for the first ball…</li></ol></section>
-<section class="p cup"><span>🏆</span><b>T20 Demo Final<small>Dream. Play. Win.</small></b></section></div>
-<div class="col c"><section id="hero"><h1>🏆 T20 Demo Final</h1><div id="teams"></div><p id="need"></p>
-<svg viewBox="0 0 400 200" aria-hidden="true"><path fill="#c9a46a" d="M172 20h56l52 180H120z"/><path stroke="#fff" stroke-width="2" d="M165 45h70M135 160h130M194 20v22M200 20v22M206 20v22"/>
-<g fill="#1565d8"><circle cx="214" cy="30" r="6"/><path d="M208 36h13l3 28h-5l-4-16-4 16h-6z"/></g><g fill="#ffd21f"><circle cx="160" cy="125" r="9"/><path d="M149 135h22l5 50h-8l-8-25-8 25h-8z"/><circle cx="70" cy="50" r="5"/><path d="M65 56h10l3 24H62z"/><circle cx="335" cy="50" r="5"/><path d="M330 56h10l3 24h-16z"/></g>
-<g fill="#e0457b"><circle cx="248" cy="115" r="9"/><path d="M237 125h22l-3 60h-16z"/></g></svg></section>
-<section class="p" data-s="live" id="card"><div role="tablist" id="tabs"></div><div id="tabBody"></div></section></div>
-<div class="col r"><section class="p" data-s="live leaderboard predictions"><h2>🏆 Prediction leaderboard</h2><ol id="board"></ol>
-<h2>🕒 Next over prediction</h2><p id="openText"></p><div class="row" id="buckets"></div></section>
-<section class="p" data-s="live chat"><h2>💬 Fan chat</h2><ul id="chat" aria-live="polite"><li>No messages yet. Say hello.</li></ul>
-<form id="chatForm" class="row"><input name="t" aria-label="Message" placeholder="Type a message…" maxlength="200" required><button>Send</button></form></section>
-<section class="p ask" data-s="live ask"><h2>✦ Ask the match</h2><form id="askForm" class="row"><input name="t" aria-label="Question" placeholder="Who is the top scorer?" maxlength="200" required><button type="button" id="mic" aria-label="Ask by voice">🎤</button><button>Ask</button></form><p id="answer" aria-live="polite"></p></section></div>
-</main>
-<footer><span id="count">● Live</span><span id="line" aria-live="polite">Commentary will appear here.</span><button id="bell">🔔 Wicket alerts</button><button id="bowl" hidden>Bowl a ball</button></footer>
-<div id="ball" aria-hidden="true"></div>
-<dialog id="auth"><form method="dialog" id="authForm"><h2>Join the match</h2><input name="name" aria-label="Name" placeholder="Name (sign up only)"><input name="email" type="email" aria-label="Email" placeholder="Email" required><input name="password" type="password" aria-label="Password" placeholder="Password, 6+ characters" minlength="6" required><p id="authErr" role="alert"></p><div class="row"><button value="login">Log in</button><button value="signup">Sign up</button><button type="button" id="close">Close</button></div></form></dialog>
-<script src="app.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Krikbuzz Live</title>
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#06122b">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body data-v="live">
+  <header>
+    <b class="logo"><i></i><span>Krikbuzz <em>Live</em><small>Feel the match. Live!</small></span></b>
+    <nav aria-label="Sections"></nav>
+    <div class="hdr-actions">
+      <button id="bell" class="icon-btn" aria-label="Wicket alerts" title="Wicket alerts">🔔</button>
+      <button id="user">Log in</button>
+    </div>
+  </header>
+  <p id="status" role="status">Connecting…</p>
+  <main>
+    <div class="col l">
+      <section class="p" data-s="live" id="summaryCard">
+        <div class="card-head"><h2>IND vs AUS</h2><span class="live-pill">● LIVE</span></div>
+        <p class="muted">Loading match summary…</p>
+      </section>
+      <section class="p" data-s="live commentary">
+        <div class="card-head"><h2>Ball by ball</h2><span class="muted">Latest</span></div>
+        <ol id="feed"><li>Waiting for the first ball…</li></ol>
+      </section>
+      <section class="p cup">
+        <span>🏆</span>
+        <b>T20 Demo Final<small>Dream. Play. <em>Win.</em></small></b>
+      </section>
+    </div>
+
+    <div class="col c">
+      <section id="hero">
+        <h1>🏆 T20 DEMO FINAL</h1>
+        <div id="teams"></div>
+        <p id="need">Connecting to live feed…</p>
+        <svg viewBox="0 0 400 200" aria-hidden="true">
+          <path fill="#c9a46a" d="M172 20h56l52 180H120z"/>
+          <path stroke="#fff" stroke-width="2" d="M165 45h70M135 160h130M194 20v22M200 20v22M206 20v22"/>
+          <g fill="#1565d8"><circle cx="214" cy="30" r="6"/><path d="M208 36h13l3 28h-5l-4-16-4 16h-6z"/></g>
+          <g fill="#ffd21f"><circle cx="160" cy="125" r="9"/><path d="M149 135h22l5 50h-8l-8-25-8 25h-8z"/><circle cx="70" cy="50" r="5"/><path d="M65 56h10l3 24H62z"/><circle cx="335" cy="50" r="5"/><path d="M330 56h10l3 24h-16z"/></g>
+          <g fill="#e0457b"><circle cx="248" cy="115" r="9"/><path d="M237 125h22l-3 60h-16z"/></g>
+        </svg>
+      </section>
+      <section class="p" data-s="live" id="card">
+        <div role="tablist" id="tabs"></div>
+        <div id="tabBody"></div>
+      </section>
+    </div>
+
+    <div class="col r">
+      <section class="p" data-s="live leaderboard predictions">
+        <h2>🏆 Prediction leaderboard</h2>
+        <ol id="board"></ol>
+        <h2 class="sub-h2">🕒 Next over prediction</h2>
+        <p id="openText" class="muted"></p>
+        <div class="row" id="buckets"></div>
+      </section>
+      <section class="p" data-s="live chat">
+        <h2>💬 Fan chat</h2>
+        <ul id="chat" aria-live="polite"><li>No messages yet. Say hello.</li></ul>
+        <form id="chatForm" class="row">
+          <input name="t" aria-label="Message" placeholder="Type a message…" maxlength="200" required>
+          <button>Send</button>
+        </form>
+      </section>
+      <section class="p ask" data-s="live ask">
+        <h2>✦ Ask the match</h2>
+        <form id="askForm" class="row">
+          <input name="t" aria-label="Question" placeholder="Who is the top scorer?" maxlength="200" required>
+          <button type="button" id="mic" aria-label="Ask by voice">🎤</button>
+          <button class="ask-btn">Ask</button>
+        </form>
+        <p id="answer" aria-live="polite"></p>
+      </section>
+    </div>
+  </main>
+  <footer>
+    <span id="count">● Live</span>
+    <span id="line" aria-live="polite">Commentary will appear here.</span>
+    <span class="tag">#KrikbuzzLive</span>
+    <button id="bowl" hidden>Bowl a ball</button>
+  </footer>
+  <div id="ball" aria-hidden="true"></div>
+  <dialog id="auth">
+    <form method="dialog" id="authForm">
+      <h2>Join the match</h2>
+      <input name="name" aria-label="Name" placeholder="Name (sign up only)">
+      <input name="email" type="email" aria-label="Email" placeholder="Email" required>
+      <input name="password" type="password" aria-label="Password" placeholder="Password, 6+ characters" minlength="6" required>
+      <p id="authErr" role="alert"></p>
+      <div class="row">
+        <button value="login">Log in</button>
+        <button value="signup">Sign up</button>
+        <button type="button" id="close">Close</button>
+      </div>
+    </form>
+  </dialog>
+  <script src="app.js"></script>
+</body>
+</html>

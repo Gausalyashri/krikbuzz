@@ -12,9 +12,10 @@ async function api(path, body) {
   return d;
 }
 const fly = () => { const b = $('#ball'); b.classList.remove('fly'); void b.offsetWidth; b.classList.add('fly'); };
-['Live', 'Commentary', 'Predictions', 'Leaderboard', 'Chat', 'Ask'].forEach(n => {
+const NAV = [['Live', '🏠'], ['Commentary', '💬'], ['Predictions', '🔮'], ['Leaderboard', '🏆'], ['Chat', '💭'], ['Ask', '✦']];
+NAV.forEach(([n, ic]) => {
   const b = document.createElement('button'), v = n.toLowerCase();
-  b.textContent = n; b.setAttribute('aria-current', v === 'live');
+  b.textContent = `${ic} ${n}`; b.setAttribute('aria-current', v === 'live');
   b.onclick = () => {
     document.body.dataset.v = v;
     document.querySelectorAll('nav button').forEach(x => x.setAttribute('aria-current', x === b));
@@ -46,10 +47,14 @@ function render() {
   const s = b.score, cur = balls.filter(x => x.innings === b.innings), first = balls.filter(x => x.innings === 1).at(-1)?.score;
   const sc = t => s.team === t ? s : b.innings === 2 ? first : null;
   const show = t => sc(t) ? `${sc(t).runs}/${sc(t).wickets}` : 'Yet to bat';
+  const ov = t => sc(t) ? `${sc(t).overs} ov` : '';
   const needText = s.target === null ? `${s.team} batting first` : s.done ? (s.runs >= s.target ? `${s.team} win!` : s.runs === s.target - 1 ? 'Match tied' : `${s.field} win by ${s.target - 1 - s.runs} runs`) : `${s.team} need ${s.need} runs from ${s.left} balls`;
   $('#need').textContent = needText;
-  $('#teams').innerHTML = ['India', 'Australia'].map((t, i) => `<div>${i ? '🇦🇺' : '🇮🇳'}<small>${t}</small>${show(t)}<small>${sc(t) ? sc(t).overs + ' overs' : ''}</small></div>`).join('<em>VS</em>');
-  $('#summaryCard').innerHTML = `<h2>IND vs AUS · Live</h2>` + rows([['India', show('India')], ['Australia', show('Australia')], ['Overs', s.overs], ['Run rate', s.rr], ['Required rate', s.rrr ?? '–'], ['Target', s.target ?? '–']]) + `<p>${esc(needText)}</p>`;
+  $('#teams').innerHTML = ['India', 'Australia'].map((t, i) => `<div>${i ? '🇦🇺' : '🇮🇳'}<small>${t.toUpperCase()}</small>${show(t)}<small>${sc(t) ? sc(t).overs + ' OVERS' : ''}</small></div>`).join('<em>VS</em>');
+  $('#summaryCard').innerHTML = `<div class="card-head"><h2>IND vs AUS</h2><span class="live-pill">● LIVE</span></div>` +
+    `<div class="sum-teams"><div class="sum-row"><span>🇮🇳 IND</span><b>${show('India')} <small>${ov('India')}</small></b></div><div class="sum-row"><span>🇦🇺 AUS</span><b>${show('Australia')} <small>${ov('Australia')}</small></b></div></div>` +
+    `<p class="muted">${esc(needText)}</p>` +
+    `<div class="sum-stats"><div><span>CRR</span><b>${s.rr}</b></div><div><span>RRR</span><b>${s.rrr ?? '–'}</b></div><div><span>Target</span><b>${s.target ?? '–'}</b></div></div>`;
   $('#feed').innerHTML = cur.slice(-40).reverse().map(x => `<li><span>${x.over}.${x.ball}</span><b class="n b${label(x)}">${label(x)}</b><span style="flex:1">${esc(x.commentary || (x.wicket ? 'Wicket!' : x.runs + ' run(s)'))}</span></li>`).join('');
   $('#line').textContent = b.summary?.text || b.commentary || '';
   $('#count').textContent = `● Live · Ball ${s.legal} of 120`;
@@ -57,12 +62,16 @@ function render() {
   $('#tabs').innerHTML = names.map(n => `<button role="tab" aria-selected="${n === tab}">${n}</button>`).join('');
   document.querySelectorAll('#tabs button').forEach(x => x.onclick = () => { tab = x.textContent; render(); });
   const bats = Object.entries(s.batters), bowl = Object.entries(s.bowlers);
-  let html = rows([...bats.map(([n, p]) => [n + (p.out ? ' (out)' : ''), `${p.r} (${p.b})`]), ...bowl.map(([n, w]) => [n + ' bowling', `${w.w}/${w.r} (${Math.floor(w.b / 6)}.${w.b % 6})`])]);
+  let html = '';
+  if (tab === 'Scorecard') {
+    const batRows = rows(bats.map(([n, p]) => [n + (p.out ? ' (out)' : ''), `${p.r} (${p.b})`]));
+    const bowlRows = rows(bowl.map(([n, w]) => [n, `${w.w}/${w.r} (${Math.floor(w.b / 6)}.${w.b % 6})`]));
+    html = `<div class="sc-grid"><div class="sc-col"><h3>${esc(s.team)} Batting</h3>${batRows}</div><div class="sc-col"><h3>Bowling</h3>${bowlRows}</div><div class="sc-col"><h3>Run Rate</h3><div class="gauge" style="--v:${Math.min(s.rr * 15, 180)}" role="img" aria-label="Run rate ${s.rr}"><b>${s.rr}</b></div></div></div>`;
+  }
   if (tab === 'Key stats') html = rows([['Fours', bats.reduce((n, [, p]) => n + p.fours, 0)], ['Sixes', bats.reduce((n, [, p]) => n + p.sixes, 0)], ['Dot balls', cur.filter(x => !x.runs).length], ['Extras', cur.filter(x => x.extra).length], ['Run rate', s.rr]]);
   if (tab === 'Partnerships') { let r = 0, i = 1; const out = []; for (const x of cur) { r += x.runs; if (x.wicket) { out.push([`Wicket ${i++}`, r]); r = 0; } } html = rows([...out, ['Current', r]]); }
   if (tab === 'Manhattan') { const o = []; cur.forEach(x => o[x.over - 1] = (o[x.over - 1] || 0) + x.runs); html = `<div class="bars" role="img" aria-label="Runs per over: ${o.join(', ')}">${o.map(r => `<i title="${r} runs" style="height:${Math.min(r * 4, 100)}%"></i>`).join('')}</div>`; }
-  if (tab === 'Summary') { const sum = balls.filter(x => x.summary).at(-1)?.summary; html = sum ? `<p>${esc(sum.text)}</p><ul>${sum.highlights.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : '<p>The summary appears when an innings ends.</p>'; }
-  if (tab === 'Scorecard') html += `<div class="gauge" style="--v:${Math.min(s.rr * 15, 180)}" role="img" aria-label="Run rate ${s.rr}"><b>${s.rr}</b></div>`;
+  if (tab === 'Summary') { const sum = balls.filter(x => x.summary).at(-1)?.summary; html = sum ? `<p>${esc(sum.text)}</p><ul>${sum.highlights.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : '<p class="muted">The summary appears when an innings ends.</p>'; }
   $('#tabBody').innerHTML = html;
 }
 function predictions() {
@@ -88,8 +97,11 @@ function predictions() {
 async function board() {
   try {
     const { leaderboard } = await api(API + '/leaderboard');
-    $('#board').innerHTML = leaderboard.map((p, i) => `<li class="${p.userId === user?.user.id ? 'me' : ''}"><span>${i + 1}. ${esc(p.name)}</span><b>${p.points} pts</b></li>`).join('') || '<li>No predictions yet. Be the first.</li>';
-  } catch { $('#board').innerHTML = '<li>Leaderboard unavailable. It will retry after the over.</li>'; }
+    $('#board').innerHTML = leaderboard.map((p, i) => {
+      const me = p.userId === user?.user.id;
+      return `<li class="${me ? 'me' : ''}"><span>${i + 1}. ${esc(p.name)}${me ? '<span class="you-tag">You</span>' : ''}</span><b>+${p.points} pts</b></li>`;
+    }).join('') || '<li class="muted">No predictions yet. Be the first.</li>';
+  } catch { $('#board').innerHTML = '<li class="muted">Leaderboard unavailable. It will retry after the over.</li>'; }
 }
 function chat(m) {
   const list = $('#chat'); if (!list.dataset.has) { list.innerHTML = ''; list.dataset.has = 1; }
@@ -106,7 +118,7 @@ function connect() {
     const m = JSON.parse(e.data), prev = balls.at(-1);
     if (m.type === 'ball') {
       if (prev && m.seq <= prev.seq) return;
-      if (prev && m.seq > prev.seq + 1) return ws.close(); // gap: reconnect and replay
+      if (prev && m.seq > prev.seq + 1) return ws.close();
       if (prev && m.game !== prev.game) balls = [];
       balls.push(m);
       if (m.wicket && Date.now() - m.at < 5000) { fly(); if (window.Notification?.permission === 'granted') navigator.serviceWorker.ready.then(r => r.showNotification('Wicket!', { body: `${m.batter} is out. ${m.score.runs}/${m.score.wickets}` })); }
@@ -130,9 +142,9 @@ $('#mic').hidden = !Speech;
 $('#mic').onclick = () => { const r = new Speech(); r.lang = 'en-IN'; r.onresult = e => { $('#askForm').elements.t.value = e.results[0][0].transcript; $('#askForm').requestSubmit(); }; r.start(); };
 const b64ToU8 = s => Uint8Array.from(atob((s + '='.repeat((4 - s.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 $('#bell').onclick = async () => {
-  if (!window.Notification) return ($('#bell').textContent = 'Alerts unsupported');
+  if (!window.Notification) return ($('#bell').title = 'Alerts unsupported');
   const perm = await Notification.requestPermission();
-  if (perm !== 'granted') return ($('#bell').textContent = 'Alerts blocked');
+  if (perm !== 'granted') return ($('#bell').textContent = '🔕');
   try {
     const reg = await navigator.serviceWorker?.ready;
     if (reg?.pushManager) {
@@ -140,11 +152,13 @@ $('#bell').onclick = async () => {
       const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(publicKey) });
       await api('/api/push/subscribe', sub.toJSON());
     }
-    $('#bell').textContent = 'Alerts on';
-  } catch { $('#bell').textContent = 'Alerts on (local)'; }
+    $('#bell').textContent = '🔔✓';
+  } catch { $('#bell').textContent = '🔔✓'; }
 };
 $('#bowl').onclick = () => api(API + '/simulate', {}).catch(x => $('#status').textContent = x.message);
-const img = new Image(); img.onload = () => $('#hero').classList.add('photo'); img.src = 'stadium.jpg';
+for (const src of ['stadium.png', 'stadium.jpg']) {
+  const img = new Image(); img.onload = () => $('#hero').classList.add('photo'); img.src = src;
+}
 navigator.serviceWorker?.register('sw.js');
 (async function start() {
   try { const d = await api(API); balls = []; since = d.since; open = d.open; d.chat.forEach(chat); setUser(user); predictions(); connect(); }
