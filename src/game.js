@@ -7,28 +7,35 @@ export const side = inn => inn === 1 ? ['India','Australia'] : ['Australia','Ind
 export function card(balls, inn, target = null) {
   const [bat, field] = side(inn), batters = {}, bowlers = {};
   let runs = 0, wickets = 0, legal = 0, crease = [0, 1], next = 2;
-  for (const b of balls) {
-    const s = batters[TEAMS[bat][crease[0]]] ??= { r: 0, b: 0, fours: 0, sixes: 0, out: false };
-    const w = bowlers[b.bowler] ??= { r: 0, b: 0, w: 0 };
-    runs += b.runs; w.r += b.runs; s.r += b.bat;
-    if (b.bat === 4) s.fours++;
-    if (b.bat === 6) s.sixes++;
-    if (b.extra !== 'wd') s.b++;
-    if (!b.extra) { legal++; w.b++; }
+  for (const b of Array.isArray(balls) ? balls : []) {
+    if (!b || typeof b !== 'object') continue;
+    if (wickets >= 10 || legal >= 120 || (target !== null && runs >= target)) break;
+    const bRuns = Number(b.runs) || 0, bBat = Number(b.bat) || 0;
+    const extra = b.extra === 'wd' || b.extra === 'nb' ? b.extra : null;
+    const strikerName = TEAMS[bat]?.[crease[0]];
+    if (!strikerName) break;
+    const s = batters[strikerName] ??= { r: 0, b: 0, fours: 0, sixes: 0, out: false };
+    const w = bowlers[b.bowler || TEAMS[field][10]] ??= { r: 0, b: 0, w: 0 };
+    runs += bRuns; w.r += bRuns; s.r += bBat;
+    if (bBat === 4) s.fours++;
+    if (bBat === 6) s.sixes++;
+    if (extra !== 'wd') s.b++;
+    if (!extra) { legal++; w.b++; }
     if (b.wicket) { wickets++; w.w++; s.out = true; crease[0] = next++; }
-    else if (b.bat % 2) crease.reverse();
-    if (!b.extra && legal % 6 === 0) crease.reverse();
+    else if (bBat % 2 || (extra === 'wd' && (bRuns - 1) % 2 === 1)) crease.reverse();
+    if (!extra && legal % 6 === 0) crease.reverse();
   }
   const done = wickets >= 10 || legal >= 120 || (target !== null && runs >= target);
   return { team: bat, field, runs, wickets, legal, overs: `${Math.floor(legal / 6)}.${legal % 6}`,
     rr: legal ? +(runs * 6 / legal).toFixed(2) : 0, target,
     need: target === null ? null : Math.max(target - runs, 0), left: 120 - legal,
     rrr: target !== null && legal < 120 ? +(Math.max(target - runs, 0) * 6 / (120 - legal)).toFixed(2) : null,
-    batters, bowlers, striker: TEAMS[bat][crease[0]], done };
+    batters, bowlers, striker: TEAMS[bat]?.[crease[0]] || null, done };
 }
 
 export function nextBall(prev, inn, rnd = Math.random) {
   const c = card(prev, inn), x = rnd();
+  if (c.done) throw new Error('Innings already complete');
   const over = Math.floor(c.legal / 6) + 1;
   const b = { over, ball: c.legal % 6 + 1, runs: 0, bat: 0, extra: null, wicket: false,
     batter: c.striker, bowler: TEAMS[c.field][10 - (over - 1) % 5] };

@@ -28,7 +28,11 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     [admin.email.toLowerCase(), await bcrypt.hash(admin.password, 10)]);
   const rows = async (q, p) => (await db.query(q, p)).rows;
   const last = async () => (await rows('SELECT data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 1', [M]))[0]?.data;
-  const since = async seq => (await rows('SELECT data FROM balls WHERE match_id=$1 AND seq>$2 ORDER BY seq', [M, seq])).map(r => r.data);
+  const since = async seq => {
+    const s = Math.max(0, Number(seq) || 0);
+    if (s === 0) return (await rows('SELECT data FROM (SELECT seq,data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 300) t ORDER BY seq ASC', [M])).map(r => r.data);
+    return (await rows('SELECT data FROM balls WHERE match_id=$1 AND seq>$2 ORDER BY seq LIMIT 300', [M, s])).map(r => r.data);
+  };
 
   // Sliding-window rate limit, shared through Redis when present.
   const mem = new Map();
@@ -38,27 +42,39 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
       const res = await redis.multi().zremrangebyscore(key, 0, now - ms).zadd(key, now, randomUUID()).zcard(key).pexpire(key, ms).exec();
       if (res[2][1] > max) throw fail(429, 'Too many requests, wait a few seconds');
     } else {
+      if (mem.size > 1000) for (const [k, v] of mem) if (!v.length || v[v.length - 1] <= now - 60000) mem.delete(k);
       const a = (mem.get(key) || []).filter(t => t > now - ms);
       mem.set(key, a.concat(now).slice(-max - 1));
       if (a.length >= max) throw fail(429, 'Too many requests, wait a few seconds');
     }
   }
 
+  redis?.on?.('error', e => console.error('Redis error:', e.message));
+  sub?.on?.('error', e => console.error('Redis sub error:', e.message));
+
   const app = express(), server = http.createServer(app), wss = new WebSocketServer({ server, path: '/ws' });
   const deliver = raw => {
     const m = JSON.parse(raw);
     for (const ws of wss.clients) {
-      if (ws.readyState !== 1) continue;
+      if (ws.readyState !== 1 || ws.matchId !== M) continue;
       if (ws.bufferedAmount > 1e6) ws.terminate(); // slow client reconnects and replays
-      else if (ws.queue) ws.queue.push(m); else ws.send(raw);
+      else if (ws.queue) {
+        if (ws.queue.length >= 500) { ws.queue = null; ws.close(1013, 'slow replay'); }
+        else ws.queue.push(m);
+      } else ws.send(raw);
     }
   };
   if (sub) { await sub.subscribe('live'); sub.on('message', (_, raw) => deliver(raw)); }
-  const publish = m => redis ? redis.publish('live', JSON.stringify(m)) : deliver(JSON.stringify(m));
+  const publish = m => {
+    const raw = JSON.stringify(m);
+    if (!redis) return deliver(raw);
+    return redis.publish('live', raw).catch(e => { console.error('Redis publish failed:', e.message); deliver(raw); });
+  };
 
   wss.on('connection', async (ws, req) => {
     const u = new URL(req.url, 'http://x');
     if (u.searchParams.get('matchId') !== M) return ws.close(1008, 'unknown match');
+    ws.matchId = M;
     ws.alive = true; ws.on('pong', () => ws.alive = true); ws.on('error', () => {});
     ws.queue = []; // hold live messages while history is read, so nothing falls in the gap
     try {
@@ -107,20 +123,21 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   let chain = Promise.resolve();
   const step = () => (chain = chain.catch(() => {}).then(bowl));
   const me = randomUUID();
+  const RENEW_LOCK = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('pexpire',KEYS[1],ARGV[2]) else return 0 end";
+  const RELEASE_LOCK = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end";
   async function leader() { // only one instance may run the simulator
     if (!redis) return true;
     if (await redis.set('sim:lock', me, 'PX', 8000, 'NX')) return true;
-    if (await redis.get('sim:lock') !== me) return false;
-    await redis.pexpire('sim:lock', 8000); return true;
+    return (await redis.eval(RENEW_LOCK, 1, 'sim:lock', me, 8000)) === 1;
   }
   let busy = false;
   const timer = tickMs && setInterval(async () => {
     if (busy) return; busy = true;
-    try { if (await leader()) await step(); } catch (e) { console.error(e.message); } finally { busy = false; }
+    try { if (await leader()) await step(); } catch (e) { console.error('Simulator tick error:', e.message); } finally { busy = false; }
   }, tickMs);
 
   app.set('trust proxy', 1);
-  app.use(express.json({ limit: '8kb' }), express.static(fileURLToPath(new URL('../public', import.meta.url))));
+  app.use(express.json({ limit: '8kb' }), (req, _res, next) => { if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) req.body = {}; next(); }, express.static(fileURLToPath(new URL('../public', import.meta.url))));
   const h = fn => (req, res, next) => fn(req, res).then(out => out !== undefined && res.json(out)).catch(next);
   const auth = role => (req, res, next) => {
     try { req.user = jwt.verify((req.headers.authorization || '').replace('Bearer ', ''), secret); }
@@ -135,7 +152,10 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     return v.trim();
   };
 
-  app.get('/api/health', (_, res) => res.json({ status: 'ok' }));
+  app.get('/api/health', async (_req, res) => {
+    try { await db.query('SELECT 1'); res.json({ status: 'ok' }); }
+    catch { res.status(503).json({ status: 'error' }); }
+  });
   app.get('/api/push/public-key', (_, res) => res.json({ publicKey: vapidKeys.publicKey }));
   app.post('/api/push/subscribe', h(async (req, res) => {
     await limit('push:' + req.ip, 10, 60000);
@@ -201,10 +221,27 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     }
     return { answer: await ai.ask(str(req.body.question, 2, 200, 'question'), b?.score, { lastBall: b, firstInnings: first }) };
   }));
-  app.post('/api/matches/:id/simulate', auth('admin'), h(async () => ({ ball: await step() })));
+  app.post('/api/matches/:id/simulate', auth('admin'), h(async () => {
+    if (redis) {
+      const ok = await redis.set('sim:step', me, 'PX', 2000, 'NX');
+      if (!ok) throw fail(409, 'Simulation step already in progress');
+      try { return { ball: await step() }; }
+      finally { await redis.eval(RELEASE_LOCK, 1, 'sim:step', me).catch(() => {}); }
+    }
+    return { ball: await step() };
+  }));
   app.use((e, _req, res, _next) => {
     if (!e.status) console.error(e);
     res.status(e.status || 500).json({ error: e.status ? e.message : 'Something went wrong' });
   });
-  return { server, step, close: async () => { clearInterval(timer); clearInterval(beat); wss.clients.forEach(w => w.terminate()); await chain.catch(() => {}); server.close(); } };
+  return { server, step, close: async ({ closeDb = false } = {}) => {
+    clearInterval(timer); clearInterval(beat);
+    if (redis) await redis.eval(RELEASE_LOCK, 1, 'sim:lock', me).catch(() => {});
+    wss.clients.forEach(w => w.terminate());
+    await new Promise(r => wss.close(r));
+    await chain.catch(() => {});
+    await new Promise(r => server.close(r));
+    await Promise.allSettled([sub?.quit?.(), redis?.quit?.()]);
+    if (closeDb) await (db.end?.() || db.close?.());
+  } };
 }
