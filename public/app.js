@@ -102,9 +102,9 @@ async function board() {
     const { leaderboard } = await api(API + '/leaderboard');
     $('#board').innerHTML = leaderboard.map((p, i) => {
       const me = p.userId === user?.user.id;
-      return `<li class="${me ? 'me' : ''}"><span>${i + 1}. ${esc(p.name)}${me ? '<span class="you-tag">You</span>' : ''}</span><b>+${p.points} pts</b></li>`;
-    }).join('') || '<li class="muted">No predictions yet. Be the first.</li>';
-  } catch { $('#board').innerHTML = '<li class="muted">Leaderboard unavailable. It will retry after the over.</li>'; }
+      return `<li class="lb-row ${me ? 'me' : ''}"><span>#${i + 1}</span><span>${esc(p.name)}${me ? '<span class="you-tag">You</span>' : ''}</span><span class="lb-sub">${p.correct ?? 0} exact</span><b>${p.points} pts</b></li>`;
+    }).join('') || '<li class="empty-state">No predictions yet. Pick an over bucket to score points!</li>';
+  } catch { $('#board').innerHTML = '<li class="empty-state">Leaderboard unavailable. It will retry after the over.</li>'; }
 }
 function chat(m) {
   const list = $('#chat'); if (!list.dataset.has) { list.innerHTML = ''; list.dataset.has = 1; }
@@ -135,10 +135,26 @@ function connect() {
 }
 for (const [id, path, key] of [['#chatForm', '/chat', 'text'], ['#askForm', '/ask', 'question']]) $(id).onsubmit = async e => {
   e.preventDefault(); if (!need()) return;
-  const input = e.target.elements.t, out = $('#answer');
-  if (key === 'question') out.textContent = 'Checking the match data…';
-  try { const r = await api(API + path, { [key]: input.value }); if (r.answer) out.textContent = r.answer; else { input.value = ''; input.placeholder = 'Type a message…'; } }
-  catch (x) { if (key === 'question') out.textContent = x.message; else { input.value = ''; input.placeholder = x.message; } }
+  const input = e.target.elements.t, out = $('#answer'), val = input.value.trim();
+  if (!val) return;
+  let pending;
+  if (key === 'question') {
+    input.value = '';
+    out.insertAdjacentHTML('beforeend', `<div class="qa-msg u"><b>You</b>${esc(val)}</div>`);
+    pending = document.createElement('div');
+    pending.className = 'qa-msg a';
+    pending.innerHTML = '<b>AI Match Analyst</b>Checking the match data…';
+    out.append(pending);
+    out.scrollTop = out.scrollHeight;
+  }
+  try {
+    const r = await api(API + path, { [key]: val });
+    if (r.answer) { pending.innerHTML = `<b>AI Match Analyst</b>${esc(r.answer)}`; out.scrollTop = out.scrollHeight; }
+    else { input.value = ''; input.placeholder = 'Type a message…'; }
+  } catch (x) {
+    if (key === 'question') { pending.innerHTML = `<b>AI Match Analyst</b>${esc(x.message)}`; out.scrollTop = out.scrollHeight; }
+    else { input.value = ''; input.placeholder = x.message; }
+  }
 };
 const Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
 $('#mic').hidden = !Speech;

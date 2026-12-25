@@ -179,7 +179,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     if (!out.length) throw fail(409, 'Already predicted, or the over has started');
     res.status(201); return { innings, over, bucket };
   }));
-  app.get('/api/matches/:id/leaderboard', h(async () => ({ leaderboard: await rows('SELECT u.id AS "userId",u.name,COALESCE(sum(p.points),0)::int AS points FROM predictions p JOIN users u ON u.id=p.user_id WHERE p.match_id=$1 GROUP BY u.id,u.name ORDER BY points DESC,u.name LIMIT 20', [M]) })));
+  app.get('/api/matches/:id/leaderboard', h(async () => ({ leaderboard: await rows('SELECT u.id AS "userId",u.name,COALESCE(sum(p.points),0)::int AS points,COALESCE(sum(CASE WHEN p.points=10 THEN 1 ELSE 0 END),0)::int AS correct FROM predictions p JOIN users u ON u.id=p.user_id WHERE p.match_id=$1 GROUP BY u.id,u.name ORDER BY points DESC,correct DESC,u.name LIMIT 20', [M]) })));
   app.post('/api/matches/:id/chat', auth(), h(async (req, res) => {
     const text = str(req.body.text, 1, 200, 'message');
     await limit('chat:' + req.user.id, 5, 10000);
