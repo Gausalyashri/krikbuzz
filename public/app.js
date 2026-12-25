@@ -71,7 +71,7 @@ function render() {
     const bowlRows = rows(bowl.map(([n, w]) => [n, `${w.w}/${w.r} (${Math.floor(w.b / 6)}.${w.b % 6})`]));
     html = `<div class="sc-grid"><div class="sc-col"><h3>${esc(s.team)} Batting</h3>${batRows}</div><div class="sc-col"><h3>Bowling</h3>${bowlRows}</div><div class="sc-col"><h3>Run Rate</h3><div class="gauge" style="--v:${Math.min(s.rr * 15, 180)}" role="img" aria-label="Run rate ${s.rr}"><b>${s.rr}</b></div></div></div>`;
   }
-  if (tab === 'Key stats') html = rows([['Fours', bats.reduce((n, [, p]) => n + p.fours, 0)], ['Sixes', bats.reduce((n, [, p]) => n + p.sixes, 0)], ['Dot balls', cur.filter(x => !x.runs).length], ['Extras', cur.filter(x => x.extra).length], ['Run rate', s.rr]]);
+  if (tab === 'Key stats') html = rows([['Fours', bats.reduce((n, [, p]) => n + p.fours, 0)], ['Sixes', bats.reduce((n, [, p]) => n + p.sixes, 0)], ['Dot balls', cur.filter(x => !x.runs).length], ['Extras', cur.filter(x => x.extra).reduce((n, x) => n + x.runs, 0)], ['Run rate', s.rr]]);
   if (tab === 'Partnerships') { let r = 0, i = 1; const out = []; for (const x of cur) { r += x.runs; if (x.wicket) { out.push([`Wicket ${i++}`, r]); r = 0; } } html = rows([...out, ['Current', r]]); }
   if (tab === 'Manhattan') { const o = []; cur.forEach(x => o[x.over - 1] = (o[x.over - 1] || 0) + x.runs); html = `<div class="bars" role="img" aria-label="Runs per over: ${o.join(', ')}">${o.map(r => `<i title="${r} runs" style="height:${Math.min(r * 4, 100)}%"></i>`).join('')}</div>`; }
   if (tab === 'Summary') { const sum = balls.filter(x => x.summary).at(-1)?.summary; html = sum ? `<p>${esc(sum.text)}</p><ul>${sum.highlights.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : '<p class="muted">The summary appears when an innings ends.</p>'; }
@@ -81,9 +81,15 @@ function predictions() {
   const last = balls.at(-1);
   if (last) {
     const inn = last.innings, game = last.game;
-    open = !last.score.done && last.over < 20 ? { game, innings: inn, over: last.over + 1 } : inn === 1 ? { game, innings: 2, over: 1 } : { game: game + 1, innings: 1, over: 1 };
+    open = last.score.done ? (inn === 1 ? { game, innings: 2, over: 1 } : { game: game + 1, innings: 1, over: 1 })
+      : last.over < 20 ? { game, innings: inn, over: last.over + 1 } : null;
   }
-  if (!open) return;
+  if (!open) {
+    $('#openText').textContent = 'Final over in progress. Next innings opens when it finishes.';
+    $('#buckets').dataset.key = 'closed';
+    $('#buckets').innerHTML = '<button disabled>Locked</button>';
+    return;
+  }
   $('#openText').textContent = `Innings ${open.innings}, over ${open.over}. Locks when it starts.`;
   const key = `${open.game}.${open.innings}.${open.over}`;
   if ($('#buckets').dataset.key === key) return;
@@ -128,7 +134,7 @@ function connect() {
       try { localStorage.balls = JSON.stringify(balls.slice(-260)); } catch {}
       render(); predictions();
     } else if (m.type === 'commentary' || m.type === 'summary') {
-      const b = m.type === 'commentary' ? balls.find(x => x.seq === m.seq) : balls.at(-1);
+      const b = balls.find(x => x.seq === m.seq);
       if (b) { if (m.type === 'commentary') b.commentary = m.text; else b.summary = m; render(); }
     } else if (m.type === 'chat') chat(m); else if (m.type === 'leaderboard') board();
   };

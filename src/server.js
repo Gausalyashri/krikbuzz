@@ -62,7 +62,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     ws.alive = true; ws.on('pong', () => ws.alive = true); ws.on('error', () => {});
     ws.queue = []; // hold live messages while history is read, so nothing falls in the gap
     try {
-      let seen = Number(u.searchParams.get('since')) || 0;
+      let seen = Math.max(0, Number(u.searchParams.get('since')) || 0);
       for (const b of await since(seen)) { ws.send(JSON.stringify(b)); seen = b.seq; }
       for (const m of ws.queue) if (m.type !== 'ball' || m.seq > seen) ws.send(JSON.stringify(m));
       ws.queue = null;
@@ -93,7 +93,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     // AI & Web Push run after the ball is already out, so they can never delay the feed.
     ai.commentary(b).then(async text => { await patch(b.seq, { commentary: text }); publish({ type: 'commentary', seq: b.seq, text }); }).catch(console.error);
     if (b.wicket) sendWicketPush(b).catch(console.error);
-    if (b.score.done) ai.summary(b.score).then(async s => { await patch(b.seq, { summary: s }); publish({ type: 'summary', ...s }); }).catch(console.error);
+    if (b.score.done) ai.summary(b.score).then(async s => { await patch(b.seq, { summary: s }); publish({ type: 'summary', seq: b.seq, ...s }); }).catch(console.error);
     return b;
   }
   async function sendWicketPush(b) {
@@ -138,6 +138,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   app.get('/api/health', (_, res) => res.json({ status: 'ok' }));
   app.get('/api/push/public-key', (_, res) => res.json({ publicKey: vapidKeys.publicKey }));
   app.post('/api/push/subscribe', h(async (req, res) => {
+    await limit('push:' + req.ip, 10, 60000);
     const { endpoint, keys } = req.body || {};
     if (typeof endpoint !== 'string' || !/^https?:\/\//.test(endpoint) || typeof keys?.p256dh !== 'string' || typeof keys?.auth !== 'string') {
       throw fail(400, 'Invalid push subscription');
@@ -169,11 +170,12 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     const chat = await rows('SELECT name,text FROM chat WHERE match_id=$1 ORDER BY id DESC LIMIT 30', [M]);
     return { match: info, since: Math.max((s.first || 1) - 1, 0), open: game.openOver(b), chat: chat.reverse() };
   }));
-  app.get('/api/matches/:id/balls', h(async req => ({ balls: await since(Number(req.query.since) || 0) })));
+  app.get('/api/matches/:id/balls', h(async req => ({ balls: await since(Math.max(0, Number(req.query.since) || 0)) })));
   app.post('/api/matches/:id/predictions', auth(), h(async (req, res) => {
     const { innings, over, bucket } = req.body, i = BUCKETS.indexOf(bucket);
     if (i < 0) throw fail(400, 'Bucket must be 0-5, 6-10 or 11+');
     const open = game.openOver(await last());
+    if (!open) throw fail(409, 'Final over in progress. Next innings opens when it finishes.');
     if (innings !== open.innings || over !== open.over) throw fail(409, `Locked. Open now: innings ${open.innings}, over ${open.over}`);
     const out = await rows('INSERT INTO predictions(match_id,game,innings,over_no,user_id,bucket) SELECT $1,$2::int,$3::int,$4::int,$5::int,$6::int WHERE NOT EXISTS (SELECT 1 FROM balls WHERE match_id=$1 AND game=$2::int AND innings=$3::int AND over_no=$4::int) ON CONFLICT DO NOTHING RETURNING user_id', [M, open.game, innings, over, req.user.id, i]);
     if (!out.length) throw fail(409, 'Already predicted, or the over has started');

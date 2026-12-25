@@ -42,12 +42,12 @@ export function nextBall(prev, inn, rnd = Math.random) {
 export const bucketOf = runs => runs <= 5 ? 0 : runs <= 10 ? 1 : 2;
 export const points = (guess, actual) => guess === actual ? 10 : Math.abs(guess - actual) === 1 ? 3 : 0;
 
-// The only over a fan may predict: the next one that has not started.
+// The only over a fan may predict: the next one that has not started, or null while the 20th over is in progress.
 export function openOver(last) {
   if (!last) return { game: 1, innings: 1, over: 1 };
   const { game, innings, over } = last;
-  if (!last.score.done && over < 20) return { game, innings, over: over + 1 };
-  return innings === 1 ? { game, innings: 2, over: 1 } : { game: game + 1, innings: 1, over: 1 };
+  if (last.score.done) return innings === 1 ? { game, innings: 2, over: 1 } : { game: game + 1, innings: 1, over: 1 };
+  return over < 20 ? { game, innings, over: over + 1 } : null;
 }
 
 export const template = b => b.wicket ? `Wicket! ${b.bowler} removes ${b.batter}.`
