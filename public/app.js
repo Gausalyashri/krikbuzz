@@ -1,14 +1,14 @@
 const $ = s => document.querySelector(s), API = '/api/matches/demo';
 const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const load = k => { try { return JSON.parse(localStorage[k]); } catch { return null; } };
-let user = load('user'), balls = [], since = 0, open, ws, tab = 'Scorecard', retry = 1000;
+let user = load('user'), balls = [], since = 0, open, ws, tab = 'Scorecard', retry = 1000, retryTimer = null;
 
 async function api(path, body) {
   const r = await fetch(path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body),
     headers: { 'content-type': 'application/json', ...(user && { authorization: 'Bearer ' + user.token }) } });
-  const d = await r.json();
+  const d = await r.json().catch(() => ({}));
   if (r.status === 401 && user && !path.includes('/auth/')) setUser(null);
-  if (!r.ok) throw Error(d.error);
+  if (!r.ok) throw Error(d.error || `Request failed (${r.status})`);
   return d;
 }
 const fly = () => { const b = $('#ball'); b.classList.remove('fly'); void b.offsetWidth; b.classList.add('fly'); };
@@ -98,7 +98,10 @@ function predictions() {
     const el = document.createElement('button'); el.textContent = bucket;
     el.onclick = async () => {
       if (!need()) return;
-      try { await api(API + '/predictions', { ...open, bucket }); el.setAttribute('aria-pressed', true); } catch (x) { $('#openText').textContent = x.message; }
+      try {
+        await api(API + '/predictions', { ...open, bucket });
+        $('#buckets').querySelectorAll('button').forEach(x => x.setAttribute('aria-pressed', x === el));
+      } catch (x) { $('#openText').textContent = x.message; }
     };
     $('#buckets').append(el);
   }
@@ -119,18 +122,32 @@ function chat(m) {
   list.scrollTop = list.scrollHeight;
 }
 function connect() {
+  clearTimeout(retryTimer);
   const seq = balls.at(-1)?.seq ?? since;
+  if (ws && ws.readyState < 2) { ws.onclose = null; ws.close(); }
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws?matchId=demo&since=${seq}`);
   ws.onopen = () => { retry = 1000; $('#status').textContent = ''; };
-  ws.onclose = () => { $('#status').textContent = 'Reconnecting. Missed balls will be replayed.'; setTimeout(connect, retry); retry = Math.min(retry * 2, 10000); };
+  ws.onclose = () => {
+    $('#status').textContent = 'Reconnecting. Missed balls will be replayed.';
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, retry);
+    retry = Math.min(retry * 2, 10000);
+  };
   ws.onmessage = e => {
-    const m = JSON.parse(e.data), prev = balls.at(-1);
+    let m;
+    try { m = JSON.parse(e.data); } catch { return; }
+    const prev = balls.at(-1);
     if (m.type === 'ball') {
       if (prev && m.seq <= prev.seq) return;
       if (prev && m.seq > prev.seq + 1) return ws.close();
       if (prev && m.game !== prev.game) balls = [];
       balls.push(m);
-      if (m.wicket && Date.now() - m.at < 5000) { fly(); if (window.Notification?.permission === 'granted') navigator.serviceWorker.ready.then(r => r.showNotification('Wicket!', { body: `${m.batter} is out. ${m.score.runs}/${m.score.wickets}` })); }
+      if (m.wicket && Date.now() - m.at < 5000) {
+        fly();
+        if (window.Notification?.permission === 'granted') {
+          navigator.serviceWorker?.ready.then(r => r.showNotification('Wicket!', { body: `${m.batter} is out. ${m.score.runs}/${m.score.wickets}` })).catch(() => {});
+        }
+      }
       try { localStorage.balls = JSON.stringify(balls.slice(-260)); } catch {}
       render(); predictions();
     } else if (m.type === 'commentary' || m.type === 'summary') {
@@ -181,9 +198,7 @@ $('#bell').onclick = async () => {
   } catch { $('#bell').textContent = '🔔✓'; }
 };
 $('#bowl').onclick = () => api(API + '/simulate', {}).catch(x => $('#status').textContent = x.message);
-for (const src of ['stadium.png', 'stadium.jpg']) {
-  const img = new Image(); img.onload = () => $('#hero').classList.add('photo'); img.src = src;
-}
+const img = new Image(); img.onload = () => $('#hero').classList.add('photo'); img.src = 'stadium.jpg';
 navigator.serviceWorker?.register('sw.js');
 (async function start() {
   try { const d = await api(API); balls = []; since = d.since; open = d.open; d.chat.forEach(chat); setUser(user); predictions(); connect(); }

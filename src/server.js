@@ -191,6 +191,12 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   }, tickMs);
 
   app.set('trust proxy', 1);
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'same-origin');
+    next();
+  });
   app.use(express.json({ limit: '8kb' }), (req, _res, next) => { if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) req.body = {}; next(); }, express.static(fileURLToPath(new URL('../public', import.meta.url))));
   const h = fn => (req, res, next) => fn(req, res).then(out => out !== undefined && res.json(out)).catch(next);
   const auth = role => (req, res, next) => {
