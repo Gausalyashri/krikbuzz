@@ -156,7 +156,11 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     // AI & Web Push run after the ball is already out, so they can never delay the feed.
     ai.commentary(b).then(async text => { await patch(b.seq, { commentary: text }); publish({ type: 'commentary', seq: b.seq, text }); }).catch(console.error);
     if (b.wicket) sendWicketPush(b).catch(console.error);
-    if (b.score.done) ai.summary(b.score).then(async s => { await patch(b.seq, { summary: s }); publish({ type: 'summary', seq: b.seq, ...s }); }).catch(console.error);
+    if (b.score.done) ai.summary(b.score).then(async s => {
+      const payload = { ...s, seq: b.seq, game: b.game, innings: b.innings };
+      await patch(b.seq, { summary: payload });
+      publish({ type: 'summary', ...payload });
+    }).catch(console.error);
     return b;
   }
   async function sendWicketPush(b) {

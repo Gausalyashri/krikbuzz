@@ -40,7 +40,7 @@ export function card(balls, inn, target = null) {
   return { team: bat, field, runs, wickets, legal, overs: `${Math.floor(legal / 6)}.${legal % 6}`,
     rr: legal ? +(runs * 6 / legal).toFixed(2) : 0, target,
     need: target === null ? null : Math.max(target - runs, 0), left: 120 - legal,
-    rrr: target !== null && legal < 120 ? +(Math.max(target - runs, 0) * 6 / (120 - legal)).toFixed(2) : null,
+    rrr: target !== null && !done && legal < 120 ? +(Math.max(target - runs, 0) * 6 / (120 - legal)).toFixed(2) : null,
     batters, bowlers, striker: TEAMS[bat]?.[crease[0]] || null, done };
 }
 
@@ -64,7 +64,7 @@ export const points = (guess, actual) => guess === actual ? 10 : Math.abs(guess 
 export function openOver(last) {
   if (!last) return { game: 1, innings: 1, over: 1 };
   const { game, innings, over } = last;
-  if (last.score.done) return innings === 1 ? { game, innings: 2, over: 1 } : { game: game + 1, innings: 1, over: 1 };
+  if (last.score?.done) return innings === 1 ? { game, innings: 2, over: 1 } : { game: game + 1, innings: 1, over: 1 };
   return over < 20 ? { game, innings, over: over + 1 } : null;
 }
 

@@ -352,3 +352,75 @@ test('WS replay beyond 300 balls, partial summary, moderation false positives, a
   assert.equal(replayed[0], 2);
   assert.equal(replayed.at(-1), 320);
 });
+
+test('targeted regressions: openOver final-over, grounded paraphrases, summary metadata, extras, and SW assets', async t => {
+  // 1. openOver final-over & innings transitions
+  assert.deepEqual(openOver({ game: 1, innings: 1, over: 19, score: { done: false } }), { game: 1, innings: 1, over: 20 });
+  assert.equal(openOver({ game: 1, innings: 1, over: 20, score: { done: false } }), null);
+  assert.deepEqual(openOver({ game: 1, innings: 1, over: 12, score: { done: true } }), { game: 1, innings: 2, over: 1 });
+  assert.deepEqual(openOver({ game: 1, innings: 1, over: 20, score: { done: true } }), { game: 1, innings: 2, over: 1 });
+  assert.deepEqual(openOver({ game: 1, innings: 2, over: 20, score: { done: true } }), { game: 2, innings: 1, over: 1 });
+
+  // 2. grounded() accepts valid supported paraphrases, rejects invented facts
+  assert.equal(grounded('What a crisp four by K. Verma off W. Frost!', 'K. Verma finds the boundary off W. Frost.'), true);
+  assert.equal(grounded('A 4 from K. Verma off W. Frost!', 'K. Verma finds the boundary off W. Frost.'), true);
+  assert.equal(grounded('Huge 6 by K. Verma off W. Frost!', 'K. Verma launches W. Frost for six!'), true);
+  assert.equal(grounded('Out! W. Frost removes K. Verma.', 'Wicket! W. Frost removes K. Verma.'), true);
+  assert.equal(grounded('India lost 3 wickets in 15 overs.', 'India finished on 120/3 in 15.0 overs.'), true);
+  assert.equal(grounded('India lost 1 wicket in 15 overs.', 'India finished on 120/0 in 15.0 overs.'), false);
+  assert.equal(grounded('He is out!', 'K. Verma talks about the field off W. Frost.'), false);
+  assert.equal(grounded('India scored 120/3 in 15.1 overs.', 'India finished on 120/3 in 15.0 overs.'), false);
+  assert.equal(grounded('Dot ball from W. Frost.', 'K. Verma launches W. Frost for six!'), false);
+
+  // 3. Extras at legal = 0 keep overs 0.0 and rr 0; completed chase clears rrr
+  const extrasOnly = card([
+    { runs: 1, bat: 0, extra: 'wd', bowler: 'W. Frost' },
+    { runs: 1, bat: 0, extra: 'nb', bowler: 'W. Frost' }
+  ], 1);
+  assert.deepEqual([extrasOnly.runs, extrasOnly.legal, extrasOnly.overs, extrasOnly.rr, extrasOnly.bowlers['W. Frost'].b], [2, 0, '0.0', 0, 0]);
+  const doneChase = card([{ runs: 6, bat: 6, extra: null, wicket: false, bowler: 'K. Verma' }], 2, 5);
+  assert.deepEqual([doneChase.done, doneChase.need, doneChase.rrr], [true, 0, null]);
+
+  // 4. Summary WS event carries seq, game, innings and POST /predictions returns 409 during over 20
+  const db = new PGlite();
+  const app = await createServer({ db, secret: 's', tickMs: 0, admin: { email: 'a@x.in', password: 'secret123' } });
+  t.after(() => app.close({ closeDb: true }));
+  await new Promise(r => app.server.listen(0, r));
+  const base = `127.0.0.1:${app.server.address().port}`;
+  const fan = (await (await fetch(`http://${base}/api/auth/signup`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 's@x.in', password: 'secret123', name: 'FanS' })
+  })).json()).token;
+
+  // Insert 119 legal deliveries (over 20 in progress, not done)
+  for (let seq = 1; seq <= 119; seq++) {
+    const over = Math.floor((seq - 1) / 6) + 1;
+    const ball = ((seq - 1) % 6) + 1;
+    const b = { type: 'ball', seq, game: 1, innings: 1, over, ball, runs: 1, bat: 1, extra: null, wicket: false, batter: 'K. Verma', bowler: 'W. Frost', at: Date.now(), score: { team: 'India', field: 'Australia', runs: seq, wickets: 0, legal: seq, overs: `${Math.floor(seq / 6)}.${seq % 6}`, rr: 6, target: null, need: null, left: 120 - seq, rrr: null, batters: { 'K. Verma': { r: seq, b: seq, fours: 0, sixes: 0, out: false } }, bowlers: { 'W. Frost': { r: seq, b: seq, w: 0 } }, striker: 'K. Verma', done: false } };
+    await db.query('INSERT INTO balls VALUES($1,$2,$3,$4,$5,$6)', ['demo', seq, 1, 1, over, JSON.stringify(b)]);
+  }
+  const lockedRes = await fetch(`http://${base}/api/matches/demo/predictions`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + fan },
+    body: JSON.stringify({ innings: 2, over: 1, bucket: '6-10' })
+  });
+  assert.equal(lockedRes.status, 409);
+
+  // Subscribe to WS and bowl final ball (120) -> verify summary event has seq: 120, game: 1, innings: 1
+  const ws = new WebSocket(`ws://${base}/ws?matchId=demo&since=119`);
+  t.after(() => ws.close());
+  let summaryMsg = null;
+  ws.on('message', d => { const m = JSON.parse(d); if (m.type === 'summary') summaryMsg = m; });
+  await new Promise(r => ws.on('open', r));
+  await app.step();
+  await waitFor(() => summaryMsg !== null, 3000, 'expected summary event');
+  assert.equal(summaryMsg.seq, 120);
+  assert.equal(summaryMsg.game, 1);
+  assert.equal(summaryMsg.innings, 1);
+  assert.equal(summaryMsg.highlights.length, 3);
+
+  // 5. All SW precache assets are served with HTTP 200
+  for (const asset of ['/', '/style.css', '/app.js', '/manifest.json', '/icon.svg', '/stadium.jpg', '/sw.js']) {
+    const res = await fetch(`http://${base}${asset}`);
+    assert.equal(res.status, 200, `expected 200 for ${asset}`);
+  }
+});

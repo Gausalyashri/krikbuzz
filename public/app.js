@@ -49,18 +49,24 @@ function render() {
   const b = balls.at(-1); if (!b) return;
   const s = b.score, cur = balls.filter(x => x.innings === b.innings), first = balls.filter(x => x.innings === 1).at(-1)?.score;
   const sc = t => s.team === t ? s : b.innings === 2 ? first : null;
-  const show = t => sc(t) ? `${sc(t).runs}/${sc(t).wickets}` : 'Yet to bat';
+  const show = t => sc(t) ? `${sc(t).runs}/${sc(t).wickets}` : (b.innings === 2 && s.target !== null && s.field === t ? `Target ${s.target}` : 'Yet to bat');
   const ov = t => sc(t) ? `${sc(t).overs} ov` : '';
-  const needText = s.target === null ? `${s.team} batting first` : s.done ? (s.runs >= s.target ? `${s.team} win!` : s.runs === s.target - 1 ? 'Match tied' : `${s.field} win by ${s.target - 1 - s.runs} runs`) : `${s.team} need ${s.need} runs from ${s.left} balls`;
+  const needText = s.target === null
+    ? (s.done ? `${s.team} innings complete · Target ${s.runs + 1}` : `${s.team} batting first`)
+    : s.done ? (s.runs >= s.target ? `${s.team} win!` : s.runs === s.target - 1 ? 'Match tied' : `${s.field} win by ${s.target - 1 - s.runs} runs`)
+    : `${s.team} need ${s.need} runs from ${s.left} balls`;
+  const badge = s.done ? (s.target === null ? 'INNINGS BREAK' : 'FINAL') : '● LIVE';
   $('#need').textContent = needText;
   $('#teams').innerHTML = ['India', 'Australia'].map(t => `<div>${FLAG[t]}<small>${t.toUpperCase()}</small>${show(t)}<small>${sc(t) ? sc(t).overs + ' OVERS' : ''}</small></div>`).join('<em>VS</em>');
-  $('#summaryCard').innerHTML = `<div class="card-head"><h2>IND vs AUS</h2><span class="live-pill">● LIVE</span></div>` +
+  $('#summaryCard').innerHTML = `<div class="card-head"><h2>IND vs AUS</h2><span class="live-pill">${badge}</span></div>` +
     `<div class="sum-teams"><div class="sum-row"><span>${FLAG.India} IND</span><b>${show('India')} <small>${ov('India')}</small></b></div><div class="sum-row"><span>${FLAG.Australia} AUS</span><b>${show('Australia')} <small>${ov('Australia')}</small></b></div></div>` +
     `<p class="muted">${esc(needText)}</p>` +
     `<div class="sum-stats"><div><span>CRR</span><b>${s.rr}</b></div><div><span>RRR</span><b>${s.rrr ?? '–'}</b></div><div><span>Target</span><b>${s.target ?? '–'}</b></div></div>`;
   $('#feed').innerHTML = cur.slice(-40).reverse().map(x => `<li><span>${x.over}.${x.ball}</span><b class="n b${label(x)}">${label(x)}</b><span style="flex:1">${esc(x.commentary || (x.wicket ? 'Wicket!' : x.runs + ' run(s)'))}</span></li>`).join('');
   $('#line').textContent = b.summary?.text || b.commentary || '';
-  $('#count').textContent = `● Live · Ball ${s.legal} of 120`;
+  $('#count').textContent = s.done
+    ? (s.target === null ? `Innings break · ${s.team} ${s.runs}/${s.wickets} (${s.overs} ov)` : `Match complete · ${needText}`)
+    : `● Live · Ball ${s.legal} of 120`;
   const names = ['Scorecard', 'Key stats', 'Partnerships', 'Manhattan', 'Summary'];
   $('#tabs').innerHTML = names.map(n => `<button role="tab" aria-selected="${n === tab}">${n}</button>`).join('');
   document.querySelectorAll('#tabs button').forEach(x => x.onclick = () => { tab = x.textContent; render(); });
@@ -74,7 +80,7 @@ function render() {
   if (tab === 'Key stats') html = rows([['Fours', bats.reduce((n, [, p]) => n + p.fours, 0)], ['Sixes', bats.reduce((n, [, p]) => n + p.sixes, 0)], ['Dot balls', cur.filter(x => !x.runs).length], ['Extras', cur.filter(x => x.extra).reduce((n, x) => n + x.runs, 0)], ['Run rate', s.rr]]);
   if (tab === 'Partnerships') { let r = 0, i = 1; const out = []; for (const x of cur) { r += x.runs; if (x.wicket) { out.push([`Wicket ${i++}`, r]); r = 0; } } html = rows([...out, ['Current', r]]); }
   if (tab === 'Manhattan') { const o = []; cur.forEach(x => o[x.over - 1] = (o[x.over - 1] || 0) + x.runs); html = `<div class="bars" role="img" aria-label="Runs per over: ${o.join(', ')}">${o.map(r => `<i title="${r} runs" style="height:${Math.min(r * 4, 100)}%"></i>`).join('')}</div>`; }
-  if (tab === 'Summary') { const sum = balls.filter(x => x.summary).at(-1)?.summary; html = sum ? `<p>${esc(sum.text)}</p><ul>${sum.highlights.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : '<p class="muted">The summary appears when an innings ends.</p>'; }
+  if (tab === 'Summary') { const sumBall = balls.filter(x => x.summary).at(-1); const sum = sumBall?.summary; html = sum ? `<h3>Innings ${sum.innings ?? sumBall.innings} Summary</h3><p>${esc(sum.text)}</p><ul>${sum.highlights.map(h => `<li>${esc(h)}</li>`).join('')}</ul>` : '<p class="muted">The summary appears when an innings ends.</p>'; }
   $('#tabBody').innerHTML = html;
 }
 function predictions() {
@@ -151,8 +157,13 @@ function connect() {
       try { localStorage.balls = JSON.stringify(balls.slice(-260)); } catch {}
       render(); predictions();
     } else if (m.type === 'commentary' || m.type === 'summary') {
+      if (!Number.isInteger(m.seq)) return;
       const b = balls.find(x => x.seq === m.seq);
-      if (b) { if (m.type === 'commentary') b.commentary = m.text; else b.summary = m; render(); }
+      if (!b) return;
+      if (m.type === 'summary' && ((m.game != null && b.game !== m.game) || (m.innings != null && b.innings !== m.innings))) return;
+      if (m.type === 'commentary') b.commentary = m.text; else b.summary = m;
+      try { localStorage.balls = JSON.stringify(balls.slice(-260)); } catch {}
+      render();
     } else if (m.type === 'chat') chat(m); else if (m.type === 'leaderboard') board();
   };
 }

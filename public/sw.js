@@ -1,8 +1,19 @@
-const CACHE = 'kb2';
-const SHELL = ['/', '/style.css', '/app.js', '/manifest.json', '/icon.svg', '/stadium.jpg'];
+const CACHE = 'kb3';
+const ESSENTIAL = ['/', '/style.css', '/app.js', '/manifest.json', '/icon.svg'];
+const OPTIONAL = ['/stadium.jpg'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(
+    caches.open(CACHE)
+      .then(async c => {
+        await c.addAll(ESSENTIAL);
+        const results = await Promise.allSettled(OPTIONAL.map(url => c.add(url)));
+        results.forEach((r, i) => {
+          if (r.status === 'rejected') console.warn('Optional precache failed:', OPTIONAL[i]);
+        });
+      })
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', e => {

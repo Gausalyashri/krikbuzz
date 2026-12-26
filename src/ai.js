@@ -21,19 +21,36 @@ export async function llm(system, user) {
   }
 }
 
-const OUTCOMES = /\b(wicket|out|six|four|boundary|wide|no[- ]ball|dot)\b/gi;
+const OUTCOMES = /\b(wicket|wickets|out|six|four|boundary|wide|no[- ]ball|dot)\b/gi;
 const INITIAL_NAME = /\b[A-Z]\.\s?[A-Z][a-z]+\b/g;
+const normNum = n => n.endsWith('.0') ? n.slice(0, -2) : n;
 
-// Guardrail: every number, cricket outcome keyword, and player name in the output must already be in the facts.
+function eventSupported(evt, fLow) {
+  const e = evt.replace('-', ' ');
+  const hasWicketRatio = [...fLow.matchAll(/\d+\/(\d+)/g)].some(m => Number(m[1]) > 0);
+  if (e === 'four') return /\b(four|4|boundary)\b/.test(fLow);
+  if (e === 'six') return /\b(six|6)\b/.test(fLow);
+  if (e === 'boundary') return /\b(boundary|four|six)\b/.test(fLow);
+  if (e === 'wicket' || e === 'wickets' || e === 'out') return /\b(wicket|wickets|out|removes)\b/.test(fLow) || hasWicketRatio;
+  if (e === 'dot') return /\bdot\b/.test(fLow) || /\b0 runs?\b/.test(fLow);
+  if (e === 'wide') return /\bwide\b/.test(fLow);
+  if (e === 'no ball') return /\bno[- ]ball\b/.test(fLow);
+  return new RegExp(`\\b${e}\\b`).test(fLow);
+}
+
+// Guardrail: every number, cricket outcome keyword, and player name in the output must be supported by the facts.
 export function grounded(text, facts) {
   if (typeof text !== 'string' || !text.trim() || typeof facts !== 'string') return false;
-  const nums = s => s.match(/\d+(\.\d+)?/g) || [];
-  const fNums = nums(facts);
-  if (!nums(text).every(n => fNums.includes(n))) return false;
   const fLow = facts.toLowerCase();
-  if (!(text.toLowerCase().match(OUTCOMES) || []).every(e => fLow.includes(e.replace('-', ' ')))) return false;
+  const nums = s => (s.match(/\d+(\.\d+)?/g) || []).map(normNum);
+  const fNums = new Set(nums(facts));
+  if (/\b(four|boundary)\b/.test(fLow)) fNums.add('4');
+  if (/\bsix\b/.test(fLow)) fNums.add('6');
+  if (/\bdot\b/.test(fLow)) fNums.add('0');
+  if (!nums(text).every(n => fNums.has(n))) return false;
+  if (!(text.toLowerCase().match(OUTCOMES) || []).every(e => eventSupported(e, fLow))) return false;
   if (!(text.match(INITIAL_NAME) || []).every(n => facts.includes(n))) return false;
-  return SURNAMES.every(s => !new RegExp(`\\b${s}\\b`, 'i').test(text) || fLow.includes(s));
+  return SURNAMES.every(s => !new RegExp(`\\b${s}\\b`, 'i').test(text) || new RegExp(`\\b${s}\\b`, 'i').test(fLow));
 }
 
 export async function commentary(b) {
