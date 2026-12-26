@@ -1,7 +1,7 @@
 const $ = s => document.querySelector(s), API = '/api/matches/demo';
 const esc = v => String(v).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const load = k => { try { return JSON.parse(localStorage[k]); } catch { return null; } };
-let user = load('user'), balls = [], since = 0, open, ws, tab = 'Scorecard', retry = 1000, retryTimer = null;
+let user = load('user'), balls = [], since = 0, open, ws, tab = 'Scorecard', retry = 1000, retryTimer = null, lastFeedSeq = 0;
 
 async function api(path, body) {
   const r = await fetch(path, { method: body ? 'POST' : 'GET', body: body && JSON.stringify(body),
@@ -62,7 +62,9 @@ function render() {
     `<div class="sum-teams"><div class="sum-row"><span>${FLAG.India} IND</span><b>${show('India')} <small>${ov('India')}</small></b></div><div class="sum-row"><span>${FLAG.Australia} AUS</span><b>${show('Australia')} <small>${ov('Australia')}</small></b></div></div>` +
     `<p class="muted">${esc(needText)}</p>` +
     `<div class="sum-stats"><div><span>CRR</span><b>${s.rr}</b></div><div><span>RRR</span><b>${s.rrr ?? '–'}</b></div><div><span>Target</span><b>${s.target ?? '–'}</b></div></div>`;
-  $('#feed').innerHTML = cur.slice(-40).reverse().map(x => `<li><span>${x.over}.${x.ball}</span><b class="n b${label(x)}">${label(x)}</b><span style="flex:1">${esc(x.commentary || (x.wicket ? 'Wicket!' : x.runs + ' run(s)'))}</span></li>`).join('');
+  const feedEl = $('#feed'), isNewBall = b.seq > lastFeedSeq;
+  feedEl.innerHTML = cur.slice(-40).reverse().map((x, idx) => `<li class="${isNewBall && idx === 0 ? 'feed-in' : ''}"><span>${x.over}.${x.ball}</span><b class="n b${label(x)}">${label(x)}</b><span style="flex:1">${esc(x.commentary || (x.wicket ? 'Wicket!' : x.runs + ' run(s)'))}</span></li>`).join('');
+  if (isNewBall) { lastFeedSeq = b.seq; feedEl.scrollTop = 0; }
   $('#line').textContent = b.summary?.text || b.commentary || '';
   $('#count').textContent = s.done
     ? (s.target === null ? `Innings break · ${s.team} ${s.runs}/${s.wickets} (${s.overs} ov)` : `Match complete · ${needText}`)

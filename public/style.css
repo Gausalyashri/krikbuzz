@@ -32,7 +32,11 @@ h2{font-size:15px;margin:0 0 10px;color:#ffc83d;display:flex;align-items:center;
 .sum-stats span{display:block;font-size:11px;color:#94a3b8}
 .sum-stats b{font-size:14px;color:#f8fafc}
 ol,ul{list-style:none;margin:0;padding:0;max-height:220px;overflow-y:auto;overflow-x:hidden}
-#feed{height:220px;max-height:220px;overflow-y:auto}
+#feed{height:220px;max-height:220px;overflow-y:auto;scrollbar-width:none;-ms-overflow-style:none}
+#feed::-webkit-scrollbar{display:none}
+@keyframes feedIn{from{opacity:0;transform:translateY(-14px)}to{opacity:1;transform:none}}
+#feed li.feed-in{animation:feedIn .32s ease-out}
+@media(prefers-reduced-motion:reduce){#feed li.feed-in{animation:none}}
 li,.kv{display:flex;align-items:center;gap:8px;justify-content:space-between;padding:6px 0;border-bottom:1px solid rgba(29,49,87,.7);overflow-wrap:anywhere}
 li:last-child,.kv:last-child{border-bottom:0}
 li b.n{min-width:28px;height:24px;line-height:24px;text-align:center;border-radius:99px;background:#1d3157;font-size:12px}
