@@ -20,6 +20,7 @@ NAV.forEach(([n, ic]) => {
     document.body.dataset.v = v;
     document.querySelectorAll('nav button').forEach(x => x.setAttribute('aria-current', x === b));
     document.querySelectorAll('.p').forEach(p => p.classList.toggle('shown', (p.dataset.s || '').includes(v)));
+    if (v === 'live' || v === 'commentary') $('#feed').scrollTop = $('#feed').scrollHeight;
   };
   $('nav').append(b);
 });
@@ -63,8 +64,8 @@ function render() {
     `<p class="muted">${esc(needText)}</p>` +
     `<div class="sum-stats"><div><span>CRR</span><b>${s.rr}</b></div><div><span>RRR</span><b>${s.rrr ?? '–'}</b></div><div><span>Target</span><b>${s.target ?? '–'}</b></div></div>`;
   const feedEl = $('#feed'), isNewBall = b.seq > lastFeedSeq;
-  feedEl.innerHTML = cur.slice(-40).reverse().map((x, idx) => `<li class="${isNewBall && idx === 0 ? 'feed-in' : ''}"><span>${x.over}.${x.ball}</span><b class="n b${label(x)}">${label(x)}</b><span style="flex:1">${esc(x.commentary || (x.wicket ? 'Wicket!' : x.runs + ' run(s)'))}</span></li>`).join('');
-  if (isNewBall) { lastFeedSeq = b.seq; feedEl.scrollTop = 0; }
+  feedEl.innerHTML = cur.map((x, idx) => `<li data-seq="${x.seq}" class="${isNewBall && idx === cur.length - 1 ? 'feed-in' : ''}"><span>${x.over}.${x.ball}</span><b class="n b${label(x)}">${label(x)}</b><span style="flex:1">${esc(x.commentary || (x.wicket ? 'Wicket!' : x.runs + ' run(s)'))}</span></li>`).join('');
+  if (isNewBall) { lastFeedSeq = b.seq; feedEl.scrollTop = feedEl.scrollHeight; }
   $('#line').textContent = b.summary?.text || b.commentary || '';
   $('#count').textContent = s.done
     ? (s.target === null ? `Innings break · ${s.team} ${s.runs}/${s.wickets} (${s.overs} ov)` : `Match complete · ${needText}`)
