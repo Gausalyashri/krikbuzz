@@ -1,74 +1,139 @@
+<div align="center">
+
 # Krikbuzz Live
 
-Real-time mobile-first cricket match centre built for live fan engagement, reliable WebSocket replay, over predictions, moderated fan chat, and grounded AI commentary/Q&A.
+**Sub-second real-time cricket match centre built for fans, flaky mobile networks, and scale.**
 
-- **Live Demo:** https://krikbuzz-5bjc.onrender.com
-- **Health Check:** https://krikbuzz-5bjc.onrender.com/api/health
-- **Repository:** https://github.com/Gausalyashri/krikbuzz
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-krikbuzz--5bjc.onrender.com-22c55e?style=for-the-badge)](https://krikbuzz-5bjc.onrender.com)
+[![Health Check](https://img.shields.io/badge/Health-/api%2Fhealth-1565d8?style=for-the-badge)](https://krikbuzz-5bjc.onrender.com/api/health)
+[![Tests](https://img.shields.io/badge/Tests-13%2F13%20Passing-2fbf71?style=for-the-badge)](#verified-results)
+[![Load Test](https://img.shields.io/badge/50--Client%20WS-max%20988%20ms%20%7C%200%20loss-ffc83d?style=for-the-badge)](#verified-results)
 
-## Features Implemented
-- **M1 Auth & Roles:** Email/password signup & login (`bcryptjs`, 7-day JWT Bearer auth) with server-enforced `fan` and `admin` roles.
-- **M2 Live Feed & Scorecard:** Always-live looping `demo` match (India vs Australia) bowling every 2.5s; sequenced balls stored in Postgres/PGlite with legal-ball overs, runs, wickets, run rate, target, and required run rate.
-- **M3 Realtime & Replay:** WebSocket hub (`/ws?matchId=demo&since=<seq>`) queues live events during replay to deliver every missed ball in strict order without duplicates. Supports >300-ball cursor replay.
-- **M4 Predictions & Leaderboard:** Predict next-over run bucket (`0-5`, `6-10`, `11+`), locked atomically via PostgreSQL transaction + advisory lock when the over starts, scored (`10` exact / `3` adjacent), live leaderboard with exact-hit counts and tie-breaking.
-- **M5 Fan Chat:** Realtime chat with sliding-window rate limit (`5` msgs / `10s` -> HTTP `429`), local obfuscation filter + LLM moderation (HTTP `422` on abuse; fails closed if `LLM_API_KEY` is missing or unavailable).
-- **M6 AI Features:** Non-blocking one-line commentary grounded against structured ball facts (`groundedBall()`), plus "Ask the match" computing stats strictly from stored data with refusal for unanswerable questions and multi-intent/surname disambiguation.
-- **M7 Product Quality:** Mobile-first responsive dark broadcast UI, loading/offline/reconnect states, keyboard focus & ARIA live regions, and YouTube Live Chat-style bottom-to-top commentary scrolling.
-- **G1 Multi-Instance Scaling:** Two app instances (`:3000`, `:3001`) sharing PostgreSQL and Redis pub/sub (`docker-compose.yml`) with atomic Lua `sim:lock` / `sim:step` coordination and Redis reconnect catch-up.
-- **G2 Innings Summary:** Grounded summary with 3 highlights emitted when an innings completes, tagged with `{ seq, game, innings }`.
-- **Bonus:** VAPID Web Push wicket alerts (`sw.js`), offline PWA shell + cached scorecard (`kb3`), and Voice "Ask the match" (`SpeechRecognition`).
+Node.js 20+ · Express · Native WebSockets (`ws`) · PostgreSQL / PGlite · Redis Pub/Sub · VAPID Web Push · PWA
 
-## API Contract
-- `GET /api/health` -> `{ "status": "ok" }` (verifies DB connectivity)
-- `POST /api/auth/signup` `{ email, password, name }` -> `{ token, user }`
-- `POST /api/auth/login` `{ email, password }` -> `{ token, user }`
-- `GET /api/matches`
-- `GET /api/matches/:id`
-- `GET /api/matches/:id/balls?since=<seq>` -> `{ balls }`
-- `WS /ws?matchId=<id>&since=<seq>` (ball messages carry `"type": "ball"` and increasing `"seq"`)
-- `POST /api/matches/:id/predictions` `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`)
-- `GET /api/matches/:id/leaderboard`
-- `POST /api/matches/:id/chat` `{ text }`
-- `POST /api/matches/:id/ask` `{ question }` -> `{ answer }`
-- `POST /api/matches/:id/simulate` (admin only; bowls one ball)
-- `GET /api/push/public-key` & `POST /api/push/subscribe` (authenticated)
+</div>
 
-## Run Locally
+---
+
+## Why It Stands Out
+
+- **Zero missed balls on reconnect** — WebSockets queue live broadcasts while replaying persisted `seq > since` history in batches of 300+, then flush without duplicates.
+- **Verified live under 1 second** — 50 concurrent WebSocket clients on the deployed Render URL received `10/10` balls with `0` errors, `0` duplicates, `0` out-of-order events, and `988 ms` max latency.
+- **Atomic predictions & scoring** — `POST /predictions` and ball settlement share a single PostgreSQL transaction + `pg_advisory_xact_lock(1001)`. No double entries, no late predictions after an over starts.
+- **Zero-hallucination AI** — Commentary is validated against the **structured ball object** (`runs`, `bat`, `extra`, `wicket`, `dismissal`, `batter`, `bowler`); *Ask the Match* computes every number strictly in code and refuses unanswerable questions.
+- **Fail-closed safety** — Chat moderation blocks abuse (HTTP `422`), rate-limits at `5 / 10s` (HTTP `429`), handles disguised/leetspeak abuse locally, and **fails closed** if `LLM_API_KEY` is missing or the LLM errors/times out.
+- **Broadcast mobile-first UX** — Dark stadium UI, 3-column Scorecard + Run Rate gauge, YouTube Live Chat–style scrolling commentary, offline PWA shell, Voice Ask (`en-IN`), and VAPID Web Push wicket alerts.
+
+---
+
+## Verified Results
+
+### Automated Test Suite
+```bash
+node --test --test-concurrency=1 test/app.test.js
+# tests 13 | pass 13 | fail 0 | skipped 0
+```
+Covers cricket math (wides, no-balls, strike rotation, run-outs, 4-over bowler cap, 20th-over extras), `openOver()` locking, auth/JWT expiry, safe admin bootstrap, concurrent prediction races, leaderboard tie-breaking, `>300`-ball WS replay, invalid WS cursors/tokens, `pg.Pool` dedicated-client transactions, two-instance Redis pub/sub reconnect catch-up, fail-closed moderation, structured AI grounding, multi-intent Ask disambiguation, and PWA asset HTTP `200` checks.
+
+### 50-Client Live Load Test (`scripts/load.js`)
+Executed against the live deployment (`https://krikbuzz-5bjc.onrender.com`):
+
+| Metric | Result | Target |
+| :--- | :---: | :---: |
+| Concurrent WebSocket clients | **50 / 50 opened** | 50 |
+| Errors / Duplicates / Out-of-order | **0 / 0 / 0** | 0 |
+| Balls delivered to all 50 clients | **10 / 10 (100%)** | 100% |
+| Latency — P50 / P95 / P99 / **Max** | **786 / 976 / 987 / 988 ms** | **< 1,000 ms** |
+
+> Run it yourself: `node scripts/load.js https://krikbuzz-5bjc.onrender.com`
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  C["Mobile / Desktop PWA\n(sw.js + localStorage)"] <-->|HTTPS + WSS /ws| LB["App Instance 1 (:3000)\nApp Instance 2 (:3001)"]
+  LB <-->|Tx + Advisory Locks| PG["PostgreSQL / PGlite\n(users, balls, predictions, chat, push)"]
+  LB <-->|Pub/Sub + Lua Locks\n+ Rate Limit| R["Redis 7\n(sim:lock, sim:step, live)"]
+  LB -.->|Async, non-blocking| AI["LLM Provider\n(Groq / OpenAI-compatible)"]
+  LB -.->|Async on wicket| WP["Web Push\n(VAPID / Service Worker)"]
+```
+
+- **Database is the source of truth:** Every ball is persisted with a strictly increasing integer `seq` inside a transaction before being published.
+- **Non-blocking AI & Push:** Commentary, innings summaries, and wicket pushes execute *after* the ball is committed and broadcast so they never delay live delivery.
+- **Single-leader simulation:** Multi-instance deployments coordinate via Redis Lua locks (`sim:lock`, `sim:step` with keepalive) backed by PostgreSQL advisory lock `1001`.
+
+---
+
+## Rubric Coverage
+
+| Requirement | Status | Implementation |
+| :--- | :---: | :--- |
+| **M1** Auth & roles | Done | `bcryptjs` hashing, 7d JWT Bearer auth, server-enforced `fan`/`admin`, safe admin bootstrap (never promotes existing fans) |
+| **M2** Live feed & scorecard | Done | Always-live looping `demo` match (2.5s tick), legal-ball overs, runs, wickets, RR, target & RRR (`src/game.js`) |
+| **M3** Realtime & replay | Done | `/ws?matchId=demo&since=<seq>` gapless queue + >300-ball replay; `50/50` clients `< 1s` verified live |
+| **M4** Predictions & leaderboard | Done | `0-5`, `6-10`, `11+` locked atomically on over start; `10` exact / `3` adjacent pts; exact-hit counts + tie-breaking |
+| **M5** Fan chat | Done | Realtime WS broadcast, `5 msgs / 10s` sliding-window limit (`429`), obfuscation filter + fail-closed LLM moderation (`422`) |
+| **M6** Grounded AI | Done | Structured `groundedBall()` commentary + deterministic `ask()` with innings isolation, surname collision & multi-intent disambiguation |
+| **M7** Product quality | Done | Mobile-first responsive dark UI, loading/offline/reconnect banners, ARIA live regions, focus rings, reduced-motion support |
+| **G1** Multi-instance Redis | Done | 2 instances in `docker-compose.yml` sharing Postgres + Redis pub/sub, Lua locks, and `sub.on('ready')` catch-up |
+| **G2** Innings summary | Done | Grounded summary + 3 highlights tagged with `{ seq, game, innings }` on innings completion |
+| **Bonus** Push / PWA / Voice | Done | Authenticated VAPID Web Push wicket alerts, offline PWA shell (`kb3`), Voice Ask (`SpeechRecognition` `en-IN`) |
+
+---
+
+## API & WebSocket Contract
+
+| Method | Endpoint | Auth | Notes |
+| :--- | :--- | :---: | :--- |
+| `GET` | `/api/health` | Public | `{ "status": "ok" }` (runs `SELECT 1` DB check; `503` on failure) |
+| `POST` | `/api/auth/signup` | Public | `{ email, password, name }` → `{ token, user }` (`role: "fan"`) |
+| `POST` | `/api/auth/login` | Public | `{ email, password }` → `{ token, user }` |
+| `GET` | `/api/matches` | Public | Lists live match (`id: "demo"`) |
+| `GET` | `/api/matches/:id` | Public | Match metadata, replay cursor `since`, `open` over, recent chat |
+| `GET` | `/api/matches/:id/balls?since=<seq>` | Public | `{ balls }` after `seq` (ordered by `seq`) |
+| `WS` | `/ws?matchId=<id>&since=<seq>` | Optional header | JSON `{ "type": "ball", "seq": <int>, ... }` (URL `?token=` rejected) |
+| `POST` | `/api/matches/:id/predictions` | Bearer | `{ innings, over, bucket }` (`0-5`, `6-10`, `11+`) |
+| `GET` | `/api/matches/:id/leaderboard` | Public | Ranked by `points DESC, correct DESC, name ASC` |
+| `POST` | `/api/matches/:id/chat` | Bearer | `{ text }` (`5 / 10s` -> `429`, abuse -> `422`) |
+| `POST` | `/api/matches/:id/ask` | Bearer | `{ question }` → `{ answer }` (stored data only) |
+| `POST` | `/api/matches/:id/simulate` | Admin | Bowls one ball using the distributed lock |
+| `GET` | `/api/push/public-key` | Public | Returns VAPID public key |
+| `POST` | `/api/push/subscribe` | Bearer | Stores validated `https://` Web Push subscription |
+
+---
+
+## Quick Start
+
+### Local (zero setup, embedded PGlite)
 ```bash
 npm install
 npm start
+# Open http://localhost:3000
 ```
-Open http://localhost:3000 (uses embedded PGlite database, no setup required). Set `LLM_API_KEY` in `.env` if testing fan chat (moderation fails closed without it).
+> Set `LLM_API_KEY` in your environment to enable clean fan chat messages (moderation fails closed without it).
 
-Two instances with PostgreSQL and Redis: copy `.env.example` to `.env`, fill in all required variables (including `POSTGRES_PASSWORD`), then run:
+### Two Instances + PostgreSQL + Redis (Docker Compose)
 ```bash
+cp .env.example .env   # fill in all values below
 docker compose up --build
+# app1 -> http://localhost:3000 | app2 -> http://localhost:3001
 ```
 
-## Verification
-- **Tests:** `node --test --test-concurrency=1 test/app.test.js` -> **13/13 passed, 0 failed**.
-- **50-client live load test (`node scripts/load.js https://krikbuzz-5bjc.onrender.com`):**
-  - `clients`: 50, `opened`: 50, `errors`: 0
-  - `balls`: 10, `reachedAllClients`: 10, `duplicates`: 0, `outOfOrder`: 0
-  - `p50Ms`: 786 ms, `p95Ms`: 976 ms, `p99Ms`: 987 ms, `maxMs`: 988 ms
+### Environment Variables
+| Scope | Variables |
+| :--- | :--- |
+| **Required in production** | `DATABASE_URL`, `JWT_SECRET` (16+ chars), `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` |
+| **Required for fan chat** | `LLM_API_KEY` (defaults to Groq `llama-3.1-8b-instant`) |
+| **Required for Docker Compose** | `POSTGRES_PASSWORD` |
+| **Optional** | `PORT`, `REDIS_URL`, `VAPID_SUBJECT`, `LLM_URL`, `LLM_MODEL` |
 
-## Environment Variables
-- **Required in production:** `DATABASE_URL`, `JWT_SECRET` (16+ chars), `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`
-- **Required for fan chat:** `LLM_API_KEY` (defaults to Groq `llama-3.1-8b-instant`)
-- **Required for Docker Compose:** `POSTGRES_PASSWORD`
-- **Optional:** `PORT`, `REDIS_URL`, `VAPID_SUBJECT`, `LLM_URL`, `LLM_MODEL`
+---
 
-## Deploy
-Deploy with the included `Dockerfile` on any always-on, WebSocket-capable host with HTTPS (Render, Railway, Fly.io, or a VPS). Set the environment variables above and configure health check path `/api/health`. Note that Render's free tier spins down after inactivity, so wake the URL before live testing.
+## Engineering Walkthrough Answers
 
-## Walkthrough Answers
-- **Reconnect:** The client sends its last `seq`. The socket queues live messages while reading stored balls after `seq` from the database, then drains the queue without duplicates.
-- **No invented stats:** Commentary is validated against the structured ball object (`groundedBall()`) and summaries against computed facts (`grounded()`). "Ask the match" computes all numbers in code; unsupported questions are refused.
-- **100,000 fans:** Chat fan-out and single-node WebSocket limits break first. Next steps: batch chat messages, scale horizontally behind a load balancer with Redis pub/sub, and serve replay batches from a cache.
-
-## Design Choices & Limits
-- `public/stadium.jpg` is included in the repository as the match card hero background.
-- "Next one" prediction scoring means the adjacent bucket (`3` points vs `10` for exact).
-- The `demo` match loops continuously between innings/games; `seq` always increases and each loop increments `game`.
-- Chat moderation fails closed if `LLM_API_KEY` is missing or the LLM provider times out/errors/returns an unexpected verdict.
-- Alerts use VAPID Web Push via `public/sw.js` with in-page browser notification fallback.
+- **How does reconnect never miss a ball?** The client sends its last `seq`. The server attaches `ws.queue = []` *before* querying `balls WHERE seq > since`, sends history in batches of 300+, then drains queued live events with `seq > seen`.
+- **How are hallucinated stats prevented?** Commentary is validated against the structured ball object (`groundedBall()`) checking exact numbers, outcomes, dismissal types, and roster names. *Ask the Match* computes every stat deterministically in JavaScript; the LLM only classifies an intent keyword against an allowlist.
+- **What breaks first at 100,000 fans?** Unbatched chat fan-out and single-node WebSocket limits. Next steps: batch/throttle chat broadcasts, scale WS instances horizontally behind a load balancer with Redis pub/sub, and serve replay batches from a read cache.
+- **Design choices & limits:** The `demo` match loops India vs Australia forever with monotonically increasing `seq` and `game` numbers. Adjacent-bucket scoring awards `3` pts (`10` for exact). `public/stadium.jpg` is included in the repo. Render's free tier sleeps after inactivity, so wake `/api/health` before live demos.
