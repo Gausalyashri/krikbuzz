@@ -41,15 +41,19 @@ try {
   });
   closeServer = app.close;
 
+  const port = Number(env.PORT || 3000);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('Invalid PORT');
+  }
   await new Promise((resolve, reject) => {
     app.server.once('error', reject);
-    app.server.listen(env.PORT || 3000, () => {
+    app.server.listen(port, () => {
       app.server.off('error', reject);
       resolve();
     });
   });
   app.server.on('error', e => console.error('HTTP server error:', e.message));
-  console.log('Krikbuzz Live on :' + (env.PORT || 3000));
+  console.log('Krikbuzz Live on :' + port);
 } catch (e) {
   console.error('Startup failed:', e.message);
   if (closeServer) {

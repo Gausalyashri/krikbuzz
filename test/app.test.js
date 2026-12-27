@@ -32,6 +32,20 @@ test('AI grounding, summary, and ask context', async () => {
   assert.match(await ask('What happened on the last ball?', second, { lastBall: { over: 1, ball: 1, bat: 4, runs: 4, batter: 'L. Carter', bowler: 'K. Verma' } }), /Ball 1\.1:/);
 });
 
+const withAllowLLM = async fn => {
+  const origFetch = global.fetch, origKey = process.env.LLM_API_KEY;
+  process.env.LLM_API_KEY = 'test-key';
+  global.fetch = async (url, opts) => {
+    if (String(url).includes('127.0.0.1') || String(url).includes('localhost')) return origFetch(url, opts);
+    return { ok: true, json: async () => ({ choices: [{ message: { content: 'ALLOW' } }] }) };
+  };
+  try { return await fn(); }
+  finally {
+    global.fetch = origFetch;
+    if (origKey === undefined) delete process.env.LLM_API_KEY; else process.env.LLM_API_KEY = origKey;
+  }
+};
+
 test('contract', async () => {
   const app = await createServer({ db: new PGlite(), secret: 's', tickMs: 0, admin: { email: 'a@x.in', password: 'secret123' } });
   await new Promise(r => app.server.listen(0, r));
@@ -65,7 +79,9 @@ test('contract', async () => {
   await new Promise(r => setTimeout(r, 300));
   assert.deepEqual(seqs, [3, 4, 5, 6, 7, 8, 9, 10]);
   assert.equal((await call('/matches/demo/chat', { text: 'you idiot' }, fan))[0], 422);
-  for (let i = 0; i < 4; i++) assert.equal((await call('/matches/demo/chat', { text: 'go India' }, fan))[0], 201);
+  await withAllowLLM(async () => {
+    for (let i = 0; i < 4; i++) assert.equal((await call('/matches/demo/chat', { text: 'go India' }, fan))[0], 201);
+  });
   assert.equal((await call('/matches/demo/chat', { text: 'again' }, fan))[0], 429);
   assert.match((await call('/matches/demo/ask', { question: 'Who is the top scorer?' }, fan))[1].answer, /top scorer with \d+/);
   assert.match((await call('/matches/demo/ask', { question: 'Will it rain?' }, fan))[1].answer, /can’t answer/);
@@ -108,7 +124,9 @@ test('concurrent predictions, multi-client WS reconnect replay, and chat rate li
   ]);
   assert.deepEqual(r2.map(x => x[0]).sort(), [201, 409]);
 
-  for (let i = 0; i < 5; i++) assert.equal((await call('/matches/demo/chat', { text: 'nice shot' }, fan))[0], 201);
+  await withAllowLLM(async () => {
+    for (let i = 0; i < 5; i++) assert.equal((await call('/matches/demo/chat', { text: 'nice shot' }, fan))[0], 201);
+  });
   assert.equal((await call('/matches/demo/chat', { text: 'sixth' }, fan))[0], 429);
 
   await app.step(); await app.step();
@@ -296,7 +314,9 @@ test('WS replay beyond 300 balls, partial summary, moderation false positives, a
   assert.match(pSum.highlights[2], /No bowling/);
 
   // Moderation false positive & disguised abuse
-  assert.equal(await abusive('die-hard India fan!'), false);
+  await withAllowLLM(async () => {
+    assert.equal(await abusive('die-hard India fan!'), false);
+  });
   assert.equal(await abusive('f*ck that'), true);
 
   // Unexpected LLM moderation response respects fallback
@@ -646,20 +666,45 @@ test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguo
     assert.equal(groundedBall(phrase, { ...genericWicket, dismissal }), true, `expected ${dismissal} to pass`);
   }
 
-  // 5. Substring-safe moderation (no false positives) + missing LLM_API_KEY in production fails closed
-  assert.equal(await abusive('class hit!'), false);
-  assert.equal(await abusive('oxymoron'), false);
+  // 5. Substring-safe moderation (no false positives) + missing LLM_API_KEY fails closed in every environment
+  await withAllowLLM(async () => {
+    assert.equal(await abusive('class hit!'), false);
+    assert.equal(await abusive('oxymoron'), false);
+  });
   assert.equal(await abusive('sh1t'), true);
   assert.equal(await abusive('f.u.c.k'), true);
 
   const origNodeEnv = process.env.NODE_ENV;
   delete process.env.LLM_API_KEY;
-  process.env.NODE_ENV = 'production';
+  process.env.NODE_ENV = 'development';
   try {
+    assert.equal(await abusive('hello everyone'), true);
+    process.env.NODE_ENV = 'production';
     assert.equal(await abusive('hello everyone'), true);
   } finally {
     if (origNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = origNodeEnv;
   }
+
+  // 5b. Fabricated first name with valid surname rejected; summary rejects specific dismissal from generic wicket
+  assert.equal(groundedBall('John Verma hits a six off W. Frost!', sixBall), false);
+  assert.equal(groundedBall('john verma hits a six off w. frost!', sixBall), false);
+  assert.equal(grounded('K. Verma was caught off W. Frost.', 'Wicket! W. Frost removes K. Verma.'), false);
+  assert.equal(grounded('India lost 3 wickets.', 'India finished on 120/3 in 15.0 overs.'), true);
+  assert.equal(grounded('India lost 3 wickets, including a run out.', 'India finished on 120/3 in 15.0 overs.'), false);
+  assert.equal(grounded('K. Verma was bowled by W. Frost.', 'K. Verma was bowled by W. Frost.'), true);
+
+  // 5c. Initial + surname matching without space/dot resolves surname collisions
+  assert.match(await ask('How many runs has r.verma scored?', collisionScore), /R\. Verma has 10 runs off 5 balls/);
+  assert.match(await ask('How many runs has k verma scored?', collisionScore), /K\. Verma has 15 runs off 7 balls/);
+
+  // 5d. Missing statistics return unavailable-data responses rather than misleading zero/120 fallbacks
+  const partialScore = { team: 'India', batters: {}, bowlers: {} };
+  assert.match(await ask('How many overs left?', partialScore), /unavailable/);
+  assert.match(await ask('What is the score?', partialScore), /unavailable/);
+  assert.match(await ask('What is the run rate?', partialScore), /unavailable/);
+  assert.match(await ask('How many wickets?', partialScore), /unavailable/);
+  const realZero = { team: 'India', runs: 0, wickets: 0, overs: '0.0', left: 120, rr: 0, batters: {}, bowlers: {} };
+  assert.match(await ask('What is the score?', realZero), /India are 0\/0 after 0\.0 overs/);
 
   // 6. HTTP error, malformed JSON, target score, capitalized intent, unknown player, summary fallback, and malformed inputs
   process.env.LLM_API_KEY = 'test-key';
@@ -690,4 +735,12 @@ test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguo
   assert.match(await ask(null, null), /can’t answer/);
   assert.match(await ask('score?', null), /No balls/);
   assert.match((await summary(null)).text, /no deliveries recorded/);
+
+  // 7. Case-insensitive unknown player detection, strict boundary stats, and roster-level surname check
+  assert.match(await ask("what is r. sharma's score?", s), /can’t answer/);
+  const missingBound = { team: 'India', runs: 10, wickets: 0, overs: '1.0', left: 114, rr: 10, batters: { 'K. Verma': { r: 10, b: 6 } }, bowlers: {} };
+  assert.match(await ask('How many boundaries?', missingBound), /unavailable/);
+  const zeroBound = { team: 'India', runs: 4, wickets: 0, overs: '1.0', left: 114, rr: 4, batters: { 'K. Verma': { r: 4, b: 6, fours: 0, sixes: 0 } }, bowlers: {} };
+  assert.match(await ask('How many boundaries?', zeroBound), /0 fours and 0 sixes/);
+  assert.match(await ask('How many runs has verma scored?', collisionScore), /Multiple players match/);
 });
