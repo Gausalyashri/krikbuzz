@@ -4,7 +4,7 @@ import { PGlite } from '@electric-sql/pglite';
 import WebSocket from 'ws';
 import { createServer } from '../src/server.js';
 import { card, nextBall, points, openOver, TEAMS } from '../src/game.js';
-import { grounded, summary, ask, abusive, commentary } from '../src/ai.js';
+import { grounded, groundedBall, summary, ask, abusive, commentary } from '../src/ai.js';
 import jwt from 'jsonwebtoken';
 
 const waitFor = (cond, timeoutMs = 3000, msg = 'timed out') => new Promise((resolve, reject) => {
@@ -306,6 +306,8 @@ test('WS replay beyond 300 balls, partial summary, moderation false positives, a
   try {
     process.env.LLM_STRICT_MODERATION = 'false';
     assert.equal(await abusive('great shot'), false);
+    delete process.env.LLM_STRICT_MODERATION; // defaults to fail-closed when LLM_API_KEY is set
+    assert.equal(await abusive('great shot'), true);
     process.env.LLM_STRICT_MODERATION = 'true';
     assert.equal(await abusive('great shot'), true);
   } finally {
@@ -559,4 +561,55 @@ test('two-instance shared pub/sub coordination, Redis sub reconnect recovery, an
   listeners.add(sub2);
   sub2.emit('ready');
   await waitFor(() => c2Seqs.includes(bMissed.seq), 3000, 'expected sub2 reconnect catch-up');
+});
+
+test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguous surnames, and moderation outage', async () => {
+  // 1. Structured ball grounding rejects unsupported runs, wickets, extras, and player names (with or without dots)
+  const dotBall = { over: 1, ball: 2, runs: 0, bat: 0, extra: null, wicket: false, batter: 'K. Verma', bowler: 'W. Frost' };
+  assert.equal(groundedBall('Quiet dot ball from W. Frost to K. Verma.', dotBall), true);
+  assert.equal(groundedBall('K Verma defends W Frost cleanly.', dotBall), true);
+  assert.equal(groundedBall('K. Verma hits a four off W. Frost!', dotBall), false);
+  assert.equal(groundedBall('Wicket! W. Frost removes K. Verma.', dotBall), false);
+  assert.equal(groundedBall('B. Hayes defends W. Frost.', dotBall), false);
+  assert.equal(groundedBall('Wide ball from W. Frost.', dotBall), false);
+
+  const origFetch = global.fetch, origKey = process.env.LLM_API_KEY, origStrict = process.env.LLM_STRICT_MODERATION;
+  process.env.LLM_API_KEY = 'test-key';
+  delete process.env.LLM_STRICT_MODERATION;
+  global.fetch = async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: 'K. Verma smashes W. Frost for 6!' } }] }) });
+  try {
+    // Hallucinated 6 on a dot ball falls back to deterministic template
+    assert.equal(await commentary(dotBall), 'Dot ball. W. Frost keeps K. Verma quiet.');
+    // Moderation outage fails closed when LLM_API_KEY is configured
+    global.fetch = async () => { throw new Error('timeout'); };
+    assert.equal(await abusive('hello everyone'), true);
+    assert.equal(await abusive('ch*tiya'), true);
+  } finally {
+    global.fetch = origFetch;
+    if (origKey === undefined) delete process.env.LLM_API_KEY; else process.env.LLM_API_KEY = origKey;
+    if (origStrict === undefined) delete process.env.LLM_STRICT_MODERATION; else process.env.LLM_STRICT_MODERATION = origStrict;
+  }
+
+  // 2. Ask-the-match: multi-intent questions answer all matched intents from stored data
+  const s = card([
+    { runs: 4, bat: 4, extra: null, wicket: false, bowler: 'W. Frost' },
+    { runs: 1, bat: 1, extra: null, wicket: false, bowler: 'W. Frost' },
+    { runs: 0, bat: 0, extra: null, wicket: true, bowler: 'W. Frost' }
+  ], 1);
+  const multi = await ask('What is the score and run rate?', s);
+  assert.match(multi, /India are 5\/1 after 0\.3 overs/);
+  assert.match(multi, /scoring at 10 an over/);
+
+  // 3. Ask-the-match: bowler lookup and player-name collision disambiguation
+  const bowlerAns = await ask('How is W. Frost bowling?', s);
+  assert.match(bowlerAns, /W\. Frost has 1 wicket\(s\) for 5 runs in 0\.3 overs/);
+
+  const collisionScore = {
+    team: 'India', field: 'Australia', runs: 25, wickets: 0, legal: 12, overs: '2.0', rr: 12.5,
+    target: null, need: null, left: 108, rrr: null, done: false,
+    batters: { 'K. Verma': { r: 15, b: 7, fours: 2, sixes: 0, out: false }, 'R. Verma': { r: 10, b: 5, fours: 1, sixes: 0, out: false } },
+    bowlers: {}
+  };
+  assert.match(await ask('How many runs has Verma scored?', collisionScore), /Multiple players match/);
+  assert.match(await ask('How many runs has R. Verma scored?', collisionScore), /R\. Verma has 10 runs off 5 balls/);
 });
