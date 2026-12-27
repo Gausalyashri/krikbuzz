@@ -32,7 +32,10 @@ const COMMENTARY_WORDS = new Set([
   'dot', 'ball', 'shot', 'hit', 'strike', 'boundary', 'over', 'overs', 'wicket', 'wickets', 'new', 'last',
   'first', 'second', 'innings', 'india', 'australia', 'what', 'that', 'this', 'super', 'fine', 'well',
   'played', 'bowled', 'caught', 'direct', 'power', 'play', 'big', 'cracking', 'solid', 'tight', 'wide',
-  'free', 'runs', 'run', 'six', 'four', 'maximum', 'match', 'team', 'final', 'demo', 'live'
+  'free', 'runs', 'run', 'six', 'four', 'maximum', 'match', 'team', 'final', 'demo', 'live',
+  'top', 'scorer', 'best', 'bowler', 'rate', 'required', 'target', 'score', 'total', 'left', 'most',
+  'highest', 'who', 'how', 'many', 'has', 'have', 'did', 'was', 'are', 'the', 'and', 'for', 'with',
+  'batting', 'bowling', 'chase', 'need', 'needs', 'tell', 'show', 'give', 'about', 'from', 'after'
 ]);
 const normNum = n => n.endsWith('.0') ? n.slice(0, -2) : n;
 const normDismissal = d => String(d || '').toLowerCase().trim().replace(/[\s-]+/g, '_');
@@ -59,6 +62,9 @@ function namesSupported(text, allowedNames) {
   for (const n of text.match(INITIAL_NAME) || []) {
     const parts = n.trim().split(/\s+/);
     if (!n.includes('.') && (parts[0] === 'A' || parts[0] === 'I') && COMMENTARY_WORDS.has(parts[1].toLowerCase())) continue;
+    if (!allowedNorm.includes(normPlayer(n))) return false;
+  }
+  for (const n of text.match(/\b[a-z]\.\s*[a-z]{2,}\b/gi) || []) {
     if (!allowedNorm.includes(normPlayer(n))) return false;
   }
   for (const n of text.match(FULL_NAME) || []) {
@@ -115,6 +121,7 @@ export function groundedBall(text, b) {
 }
 
 export async function commentary(b) {
+  if (!b || typeof b !== 'object') return 'Ball update unavailable.';
   const facts = template(b);
   const t = await llm('Rewrite this cricket event as one lively line. Add no facts, names or numbers.', facts);
   return t && t.length < 160 && groundedBall(t, b) ? t : facts;
@@ -136,6 +143,7 @@ function hasDisguisedAbuse(text) {
   return spacedRuns.some(run => BAD_TOKEN.test(normLeet(run)));
 }
 
+let warnedMissingKey = false;
 export async function abusive(text) {
   if (typeof text !== 'string') return true;
   if (hasDisguisedAbuse(text)) return true;
@@ -143,6 +151,10 @@ export async function abusive(text) {
     if (process.env.NODE_ENV === 'production' || process.env.LLM_STRICT_MODERATION === 'true') {
       console.warn('LLM_API_KEY missing; enforced fail-closed moderation');
       return true;
+    }
+    if (!warnedMissingKey) {
+      warnedMissingKey = true;
+      console.warn('LLM_API_KEY missing; using deterministic moderation fallback');
     }
     return false;
   }
@@ -163,7 +175,7 @@ const INTENTS = {
   requiredRunRate: /required run ?rate|\brrr\b/,
   topScorer: /top scorer|most runs|highest scor/,
   bestBowler: /best bowler|most wickets|top bowler/,
-  required: /\b(need|require|target|chase)\b/,
+  required: /\b(need|requires?|required|target|chase)\b/,
   runRate: /run ?rate/,
   boundaries: /four|six|boundar/,
   wickets: /wicket/,
@@ -206,18 +218,19 @@ function findPlayersInQuestion(q, bats, bowls) {
 export async function ask(question, s, ctx = {}) {
   const no = 'I can’t answer that from this match’s data. Ask about the score, run rate, required run rate, top scorer, best bowler, wickets or the target.';
   if (typeof question !== 'string' || question.trim().length < 2) return no;
-  if (!s) return 'No balls have been bowled yet.';
+  if (!s || typeof s !== 'object') return 'No balls have been bowled yet.';
+  const safeCtx = ctx && typeof ctx === 'object' ? ctx : {};
   const q = question.toLowerCase();
   if (/\b(will|predict|weather|rain|yesterday|last (match|over)|career|toss|average|strike rate)\b/.test(q)) return no;
-  if (/\blast ball\b/.test(q) && ctx.lastBall) {
-    const b = ctx.lastBall;
+  if (/\blast ball\b/.test(q) && safeCtx.lastBall && typeof safeCtx.lastBall === 'object') {
+    const b = safeCtx.lastBall;
     return `Ball ${b.over}.${b.ball}: ${template(b)}`;
   }
   const askFirst = /first innings|1st innings/.test(q);
-  if (askFirst && s.target !== null && !ctx.firstInnings) {
+  if (askFirst && s.target != null && !safeCtx.firstInnings) {
     return 'First-innings data is not available.';
   }
-  const targetScore = askFirst && ctx.firstInnings ? ctx.firstInnings : s;
+  const targetScore = askFirst && safeCtx.firstInnings && typeof safeCtx.firstInnings === 'object' ? safeCtx.firstInnings : s;
   const bats = Object.entries(targetScore.batters || {});
   const bowls = Object.entries(targetScore.bowlers || {});
 
@@ -235,9 +248,16 @@ export async function ask(question, s, ctx = {}) {
   if (playerLookup.inactive?.length === 1) {
     return `${playerLookup.inactive[0]} has not batted or bowled in this innings yet.`;
   }
+  const unknownPlayer = (question.match(FULL_NAME) || []).some(n => !n.toLowerCase().split(/\s+/).every(w => COMMENTARY_WORDS.has(w))) ||
+    (question.match(INITIAL_NAME) || []).some(n => {
+      const parts = n.trim().split(/\s+/);
+      return n.includes('.') || ((parts[0] !== 'A' && parts[0] !== 'I') || !COMMENTARY_WORDS.has(parts[1].toLowerCase()));
+    });
+  if (unknownPlayer) return no;
 
   let matched = Object.keys(INTENTS).filter(i => INTENTS[i].test(q));
   if (matched.includes('requiredRunRate')) matched = matched.filter(i => i !== 'runRate' && i !== 'required');
+  if (matched.includes('required')) matched = matched.filter(i => i !== 'score');
   if (matched.includes('topScorer')) matched = matched.filter(i => i !== 'score' || /\b(score|total)\b/.test(q));
   if (matched.includes('bestBowler')) matched = matched.filter(i => i !== 'wickets');
 
@@ -255,25 +275,26 @@ export async function ask(question, s, ctx = {}) {
   }
   if (!matched.length) return no;
 
-  const top = [...bats].sort((a, b) => b[1].r - a[1].r)[0];
-  const bowl = [...bowls].sort((a, b) => b[1].w - a[1].w || a[1].r - b[1].r)[0];
-  const sum = f => bats.reduce((n, [, p]) => n + p[f], 0);
+  const top = [...bats].sort((a, b) => (b[1]?.r ?? 0) - (a[1]?.r ?? 0))[0];
+  const bowl = [...bowls].sort((a, b) => (b[1]?.w ?? 0) - (a[1]?.w ?? 0) || (a[1]?.r ?? 0) - (b[1]?.r ?? 0))[0];
+  const sum = f => bats.reduce((n, [, p]) => n + (Number(p?.[f]) || 0), 0);
+  const team = targetScore.team || 'The batting side';
   const handlers = {
-    requiredRunRate: () => targetScore.rrr === null ? 'This is the first innings, so there is no required run rate yet.' : `${targetScore.team} require ${targetScore.rrr} runs per over.`,
-    topScorer: () => top ? `${top[0]} is ${targetScore.team}’s top scorer with ${top[1].r} off ${top[1].b} balls.` : 'No batting statistics yet.',
-    bestBowler: () => bowl ? `${bowl[0]} leads the bowling with ${bowl[1].w} for ${bowl[1].r}.` : 'No bowling statistics yet.',
-    required: () => targetScore.target === null ? 'This is the first innings, so there is no target yet.' : `${targetScore.team} need ${targetScore.need} from ${targetScore.left} balls. Target ${targetScore.target}.`,
-    runRate: () => `${targetScore.team} are scoring at ${targetScore.rr} an over.`,
-    boundaries: () => `${targetScore.team} have hit ${sum('fours')} fours and ${sum('sixes')} sixes.`,
-    wickets: () => `${targetScore.team} have lost ${targetScore.wickets} wickets.`,
-    overs: () => `${targetScore.overs} overs bowled, ${targetScore.left} balls left.`,
-    score: () => `${targetScore.team} are ${targetScore.runs}/${targetScore.wickets} after ${targetScore.overs} overs.`
+    requiredRunRate: () => targetScore.rrr == null ? 'This is the first innings, so there is no required run rate yet.' : `${team} require ${targetScore.rrr} runs per over.`,
+    topScorer: () => top ? `${top[0]} is ${team}’s top scorer with ${top[1]?.r ?? 0} off ${top[1]?.b ?? 0} balls.` : 'No batting statistics yet.',
+    bestBowler: () => bowl ? `${bowl[0]} leads the bowling with ${bowl[1]?.w ?? 0} for ${bowl[1]?.r ?? 0}.` : 'No bowling statistics yet.',
+    required: () => targetScore.target == null ? 'This is the first innings, so there is no target yet.' : `${team} need ${targetScore.need ?? 0} from ${targetScore.left ?? 0} balls. Target ${targetScore.target}.`,
+    runRate: () => `${team} are scoring at ${targetScore.rr ?? 0} an over.`,
+    boundaries: () => `${team} have hit ${sum('fours')} fours and ${sum('sixes')} sixes.`,
+    wickets: () => `${team} have lost ${targetScore.wickets ?? 0} wickets.`,
+    overs: () => `${targetScore.overs ?? '0.0'} overs bowled, ${targetScore.left ?? 120} balls left.`,
+    score: () => `${team} are ${targetScore.runs ?? 0}/${targetScore.wickets ?? 0} after ${targetScore.overs ?? '0.0'} overs.`
   };
   return matched.map(k => handlers[k]()).join(' ');
 }
 
 export async function summary(s) {
-  if (!s) {
+  if (!s || typeof s !== 'object') {
     const highlights = ['Innings ended with no deliveries recorded.', 'No batting highlights.', 'No bowling highlights.'];
     return { text: highlights[0], highlights };
   }
@@ -283,12 +304,12 @@ export async function summary(s) {
     const highlights = ['Innings ended with no deliveries recorded.', 'No batting highlights.', 'No bowling highlights.'];
     return { text: highlights[0], highlights };
   }
-  const bat = bats.sort((a, b) => b[1].r - a[1].r)[0];
-  const bowl = bowls.sort((a, b) => b[1].w - a[1].w || a[1].r - b[1].r)[0];
+  const bat = bats.sort((a, b) => (b[1]?.r ?? 0) - (a[1]?.r ?? 0))[0];
+  const bowl = bowls.sort((a, b) => (b[1]?.w ?? 0) - (a[1]?.w ?? 0) || (a[1]?.r ?? 0) - (b[1]?.r ?? 0))[0];
   const highlights = [
-    `${s.team} finished on ${s.runs}/${s.wickets} in ${s.overs} overs.`,
-    bat ? `${bat[0]} top scored with ${bat[1].r} off ${bat[1].b} balls.` : 'No batting highlights.',
-    bowl ? `${bowl[0]} took ${bowl[1].w} for ${bowl[1].r}.` : 'No bowling highlights.'
+    `${s.team || 'The batting side'} finished on ${s.runs ?? 0}/${s.wickets ?? 0} in ${s.overs ?? '0.0'} overs.`,
+    bat ? `${bat[0]} top scored with ${bat[1]?.r ?? 0} off ${bat[1]?.b ?? 0} balls.` : 'No batting highlights.',
+    bowl ? `${bowl[0]} took ${bowl[1]?.w ?? 0} for ${bowl[1]?.r ?? 0}.` : 'No bowling highlights.'
   ];
   const facts = highlights.join(' ');
   const t = await llm('Summarise this innings in two sentences using only these facts.', facts);

@@ -660,4 +660,34 @@ test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguo
   } finally {
     if (origNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = origNodeEnv;
   }
+
+  // 6. HTTP error, malformed JSON, target score, capitalized intent, unknown player, summary fallback, and malformed inputs
+  process.env.LLM_API_KEY = 'test-key';
+  const prevFetch = global.fetch;
+  try {
+    global.fetch = async () => ({ ok: false, status: 500 });
+    assert.equal(await abusive('hello everyone'), true);
+    global.fetch = async () => ({ ok: true, json: async () => { throw new SyntaxError('bad json'); } });
+    assert.equal(await abusive('hello everyone'), true);
+    global.fetch = async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: 'India scored 999 runs!' } }] }) });
+    const fallbackSum = await summary(s);
+    assert.match(fallbackSum.text, /India finished on 5\/1 in 0\.3 overs/);
+  } finally {
+    global.fetch = prevFetch;
+    delete process.env.LLM_API_KEY;
+  }
+
+  assert.match(await ask('What is the target score?', inn2), /Target 10/);
+  assert.match(await ask('Who is the Top Scorer?', s), /top scorer with \d+/);
+  assert.match(await ask('How many runs has Virat Kohli scored?', s), /can’t answer/);
+  assert.match(await ask('What has H. Gill done?', s), /has not batted or bowled/);
+
+  // Malformed inputs do not crash any exported function
+  assert.equal(grounded(null, null), false);
+  assert.equal(groundedBall(null, null), false);
+  assert.equal(await commentary(null), 'Ball update unavailable.');
+  assert.equal(await abusive(null), true);
+  assert.match(await ask(null, null), /can’t answer/);
+  assert.match(await ask('score?', null), /No balls/);
+  assert.match((await summary(null)).text, /no deliveries recorded/);
 });
