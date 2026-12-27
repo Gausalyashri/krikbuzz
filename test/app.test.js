@@ -305,7 +305,7 @@ test('WS replay beyond 300 balls, partial summary, moderation false positives, a
   global.fetch = async () => ({ ok: true, json: async () => ({ choices: [{ message: { content: 'MAYBE' } }] }) });
   try {
     process.env.LLM_STRICT_MODERATION = 'false';
-    assert.equal(await abusive('great shot'), false);
+    assert.equal(await abusive('great shot'), true);
     delete process.env.LLM_STRICT_MODERATION; // defaults to fail-closed when LLM_API_KEY is set
     assert.equal(await abusive('great shot'), true);
     process.env.LLM_STRICT_MODERATION = 'true';
@@ -573,6 +573,15 @@ test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguo
   assert.equal(groundedBall('B. Hayes defends W. Frost.', dotBall), false);
   assert.equal(groundedBall('Wide ball from W. Frost.', dotBall), false);
 
+  // Dismissal type validation against b.dismissal
+  const bowledWicket = { over: 2, ball: 1, runs: 0, bat: 0, extra: null, wicket: true, dismissal: 'bowled', batter: 'K. Verma', bowler: 'W. Frost' };
+  const genericWicket = { over: 2, ball: 1, runs: 0, bat: 0, extra: null, wicket: true, batter: 'K. Verma', bowler: 'W. Frost' };
+  assert.equal(groundedBall('Bowled! W. Frost removes K. Verma.', bowledWicket), true);
+  assert.equal(groundedBall('Caught! K. Verma is out off W. Frost.', bowledWicket), false);
+  assert.equal(groundedBall('LBW! W. Frost removes K. Verma.', genericWicket), false);
+  assert.equal(groundedBall('Run out! K. Verma is out.', genericWicket), false);
+  assert.equal(groundedBall('Wicket! W. Frost removes K. Verma.', genericWicket), true);
+
   const origFetch = global.fetch, origKey = process.env.LLM_API_KEY, origStrict = process.env.LLM_STRICT_MODERATION;
   process.env.LLM_API_KEY = 'test-key';
   delete process.env.LLM_STRICT_MODERATION;
@@ -580,8 +589,10 @@ test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguo
   try {
     // Hallucinated 6 on a dot ball falls back to deterministic template
     assert.equal(await commentary(dotBall), 'Dot ball. W. Frost keeps K. Verma quiet.');
-    // Moderation outage fails closed when LLM_API_KEY is configured
+    // Moderation outage fails closed even if LLM_STRICT_MODERATION=false when LLM_API_KEY is configured
     global.fetch = async () => { throw new Error('timeout'); };
+    assert.equal(await abusive('hello everyone'), true);
+    process.env.LLM_STRICT_MODERATION = 'false';
     assert.equal(await abusive('hello everyone'), true);
     assert.equal(await abusive('ch*tiya'), true);
   } finally {
@@ -590,7 +601,7 @@ test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguo
     if (origStrict === undefined) delete process.env.LLM_STRICT_MODERATION; else process.env.LLM_STRICT_MODERATION = origStrict;
   }
 
-  // 2. Ask-the-match: multi-intent questions answer all matched intents from stored data
+  // 2. Ask-the-match: supported multi-intent pairs answer deliberately; unsupported multi-intent requests clarification
   const s = card([
     { runs: 4, bat: 4, extra: null, wicket: false, bowler: 'W. Frost' },
     { runs: 1, bat: 1, extra: null, wicket: false, bowler: 'W. Frost' },
@@ -599,6 +610,11 @@ test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguo
   const multi = await ask('What is the score and run rate?', s);
   assert.match(multi, /India are 5\/1 after 0\.3 overs/);
   assert.match(multi, /scoring at 10 an over/);
+  assert.match(await ask('Tell me top scorer, boundaries, and wickets', s), /multiple questions/i);
+
+  // First-innings scope protection when in second innings without firstInnings context
+  const inn2 = card([{ runs: 4, bat: 4, extra: null, wicket: false, bowler: 'K. Verma' }], 2, 10);
+  assert.match(await ask('What was the first innings score?', inn2), /First-innings data is not available/);
 
   // 3. Ask-the-match: bowler lookup and player-name collision disambiguation
   const bowlerAns = await ask('How is W. Frost bowling?', s);
@@ -611,5 +627,6 @@ test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguo
     bowlers: {}
   };
   assert.match(await ask('How many runs has Verma scored?', collisionScore), /Multiple players match/);
+  assert.match(await ask('Compare K. Verma and R. Verma', collisionScore), /Multiple players match/);
   assert.match(await ask('How many runs has R. Verma scored?', collisionScore), /R\. Verma has 10 runs off 5 balls/);
 });
