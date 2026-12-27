@@ -130,10 +130,3 @@ docker compose up --build
 | **Optional** | `PORT`, `REDIS_URL`, `VAPID_SUBJECT`, `LLM_URL`, `LLM_MODEL` |
 
 ---
-
-## Engineering Walkthrough Answers
-
-- **How does reconnect never miss a ball?** The client sends its last `seq`. The server attaches `ws.queue = []` *before* querying `balls WHERE seq > since`, sends history in batches of 300+, then drains queued live events with `seq > seen`.
-- **How are hallucinated stats prevented?** Commentary is validated against the structured ball object (`groundedBall()`) checking exact numbers, outcomes, dismissal types, and roster names. *Ask the Match* computes every stat deterministically in JavaScript; the LLM only classifies an intent keyword against an allowlist.
-- **What breaks first at 100,000 fans?** Unbatched chat fan-out and single-node WebSocket limits. Next steps: batch/throttle chat broadcasts, scale WS instances horizontally behind a load balancer with Redis pub/sub, and serve replay batches from a read cache.
-- **Design choices & limits:** The `demo` match loops India vs Australia forever with monotonically increasing `seq` and `game` numbers. Adjacent-bucket scoring awards `3` pts (`10` for exact). `public/stadium.jpg` is included in the repo. Render's free tier sleeps after inactivity, so wake `/api/health` before live demos.
