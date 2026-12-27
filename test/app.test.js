@@ -629,4 +629,35 @@ test('AI reliability: structured commentary grounding, multi-intent Ask, ambiguo
   assert.match(await ask('How many runs has Verma scored?', collisionScore), /Multiple players match/);
   assert.match(await ask('Compare K. Verma and R. Verma', collisionScore), /Multiple players match/);
   assert.match(await ask('How many runs has R. Verma scored?', collisionScore), /R\. Verma has 10 runs off 5 balls/);
+
+  // 4. Ordinary commentary words not falsely rejected as player names; all supported dismissal types
+  const sixBall = { over: 3, ball: 4, runs: 6, bat: 6, extra: null, wicket: false, batter: 'K. Verma', bowler: 'W. Frost' };
+  assert.equal(groundedBall('Great Shot! K. Verma launches W. Frost for six!', sixBall), true);
+  assert.equal(groundedBall('A Brilliant Hit by K. Verma off W. Frost!', sixBall), true);
+  assert.equal(groundedBall('Virat Kohli launches W. Frost for six!', sixBall), false);
+
+  for (const [dismissal, phrase] of [
+    ['bowled', 'Bowled! W. Frost removes K. Verma.'],
+    ['caught', 'Caught! K. Verma departs off W. Frost.'],
+    ['lbw', 'LBW! W. Frost traps K. Verma.'],
+    ['stumped', 'Stumped! K. Verma is out off W. Frost.'],
+    ['run_out', 'Run out! K. Verma is out.']
+  ]) {
+    assert.equal(groundedBall(phrase, { ...genericWicket, dismissal }), true, `expected ${dismissal} to pass`);
+  }
+
+  // 5. Substring-safe moderation (no false positives) + missing LLM_API_KEY in production fails closed
+  assert.equal(await abusive('class hit!'), false);
+  assert.equal(await abusive('oxymoron'), false);
+  assert.equal(await abusive('sh1t'), true);
+  assert.equal(await abusive('f.u.c.k'), true);
+
+  const origNodeEnv = process.env.NODE_ENV;
+  delete process.env.LLM_API_KEY;
+  process.env.NODE_ENV = 'production';
+  try {
+    assert.equal(await abusive('hello everyone'), true);
+  } finally {
+    if (origNodeEnv === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = origNodeEnv;
+  }
 });
