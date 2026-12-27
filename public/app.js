@@ -215,8 +215,12 @@ $('#bowl').onclick = () => api(API + '/simulate', {}).catch(x => $('#status').te
 const img = new Image(); img.onload = () => $('#hero').classList.add('photo'); img.src = 'stadium.jpg';
 navigator.serviceWorker?.register('sw.js');
 (async function start() {
-  try { const d = await api(API); balls = []; since = d.since; open = d.open; d.chat.forEach(chat); setUser(user); predictions(); connect(); }
-  catch {
+  try {
+    const d = await api(API);
+    balls = []; since = d.since; open = d.open;
+    $('#chat').innerHTML = ''; delete $('#chat').dataset.has;
+    d.chat.forEach(chat); setUser(user); predictions(); connect();
+  } catch {
     balls = load('balls') || []; render();
     $('#status').textContent = 'Offline. Showing the last saved scorecard.'; setTimeout(start, 5000);
   }

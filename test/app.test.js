@@ -501,3 +501,62 @@ test('deployment fixes: pg.Pool tx client reuse, safe admin bootstrap, Redis pub
   assert.equal(releases, 1);
   assert.deepEqual(txLogs, [[1, 'BEGIN'], [1, 'INSERT'], [1, 'COMMIT']]);
 });
+
+test('two-instance shared pub/sub coordination, Redis sub reconnect recovery, and no-ball extra rotation', async t => {
+  // 1. No-ball with extra bye/leg-bye odd run rotates strike
+  const nbRot = card([{ runs: 2, bat: 0, extra: 'nb', wicket: false, bowler: 'W. Frost' }], 1);
+  assert.equal(nbRot.striker, 'S. Nair');
+  assert.equal(nbRot.overs, '0.0');
+
+  // 2. Two instances sharing one DB and one Redis pub/sub + lock bus
+  const sharedDb = new PGlite();
+  const kv = new Map();
+  const listeners = new Set();
+  const makeBus = () => {
+    const handlers = {};
+    const client = {
+      on(ev, fn) { (handlers[ev] ??= []).push(fn); return client; },
+      emit(ev, ...args) { (handlers[ev] || []).forEach(fn => fn(...args)); },
+      async ping() { return 'PONG'; },
+      async subscribe() { listeners.add(client); },
+      async quit() { listeners.delete(client); },
+      async publish(ch, raw) { for (const c of listeners) c.emit('message', ch, raw); return listeners.size; },
+      async set(k, v, _m, _ttl, flag) { if (flag === 'NX' && kv.has(k)) return null; kv.set(k, v); return 'OK'; },
+      async eval(script, _n, k, val) {
+        if (kv.get(k) !== val) return 0;
+        return script.includes('del') ? (kv.delete(k), 1) : 1;
+      },
+      multi() {
+        const m = { zremrangebyscore: () => m, zadd: () => m, zcard: () => m, pexpire: () => m, async exec() { return [[null, 0], [null, 1], [null, 1], [null, 1]]; } };
+        return m;
+      }
+    };
+    return client;
+  };
+
+  const sub1 = makeBus(), sub2 = makeBus();
+  const inst1 = await createServer({ db: sharedDb, redis: makeBus(), sub: sub1, secret: 's', tickMs: 80 });
+  const inst2 = await createServer({ db: sharedDb, redis: makeBus(), sub: sub2, secret: 's', tickMs: 80 });
+  t.after(() => inst1.close());
+  t.after(() => inst2.close({ closeDb: true }));
+  await Promise.all([new Promise(r => inst1.server.listen(0, r)), new Promise(r => inst2.server.listen(0, r))]);
+
+  const c1Seqs = [], c2Seqs = [];
+  const ws1 = new WebSocket(`ws://127.0.0.1:${inst1.server.address().port}/ws?matchId=demo&since=0`);
+  const ws2 = new WebSocket(`ws://127.0.0.1:${inst2.server.address().port}/ws?matchId=demo&since=0`);
+  t.after(() => { ws1.close(); ws2.close(); });
+  ws1.on('message', d => { const m = JSON.parse(d); if (m.type === 'ball') c1Seqs.push(m.seq); });
+  ws2.on('message', d => { const m = JSON.parse(d); if (m.type === 'ball') c2Seqs.push(m.seq); });
+  await Promise.all([new Promise(r => ws1.on('open', r)), new Promise(r => ws2.on('open', r))]);
+
+  await waitFor(() => c1Seqs.length >= 3 && c2Seqs.length >= 3, 4000, 'expected 3+ balls across both instances');
+  assert.deepEqual(c1Seqs.slice(0, 3), [1, 2, 3]);
+  assert.deepEqual(c2Seqs.slice(0, 3), [1, 2, 3]);
+
+  // 3. Simulate sub2 reconnect ('ready') recovering a ball missed while unsubscribed
+  listeners.delete(sub2);
+  const bMissed = await inst1.step();
+  listeners.add(sub2);
+  sub2.emit('ready');
+  await waitFor(() => c2Seqs.includes(bMissed.seq), 3000, 'expected sub2 reconnect catch-up');
+});

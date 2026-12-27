@@ -85,8 +85,10 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   sub?.on?.('error', e => console.error('Redis sub error:', e.message));
 
   const app = express(), server = http.createServer(app), wss = new WebSocketServer({ server, path: '/ws' });
+  let lastDeliveredSeq = 0;
   const deliver = raw => {
     const m = JSON.parse(raw);
+    if (m.type === 'ball' && Number.isInteger(m.seq)) lastDeliveredSeq = Math.max(lastDeliveredSeq, m.seq);
     for (const ws of wss.clients) {
       if (ws.readyState !== 1 || ws.matchId !== M) continue;
       if (ws.bufferedAmount > 1e6) ws.terminate(); // slow client reconnects and replays
@@ -96,7 +98,18 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
       } else ws.send(raw);
     }
   };
-  if (sub) { await sub.subscribe('live'); sub.on('message', (_, raw) => deliver(raw)); }
+  if (sub) {
+    let subInitialized = false;
+    await sub.subscribe('live');
+    subInitialized = true;
+    sub.on('message', (_, raw) => deliver(raw));
+    sub.on('ready', async () => {
+      if (!subInitialized || stopped) return;
+      try {
+        for (const b of await since(lastDeliveredSeq)) deliver(JSON.stringify(b));
+      } catch (e) { console.error('Redis reconnect catch-up error:', e.message); }
+    });
+  }
   const publish = async m => {
     const raw = JSON.stringify(m);
     if (!redis) return deliver(raw);
@@ -144,7 +157,10 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
           if (batch.length < 300) break;
         }
       }
-      for (const m of ws.queue || []) if (m.type !== 'ball' || m.seq > seen) ws.send(JSON.stringify(m));
+      for (const m of ws.queue || []) {
+        if (ws.readyState !== 1) return;
+        if (m.type !== 'ball' || m.seq > seen) ws.send(JSON.stringify(m));
+      }
       ws.queue = null;
     } catch { ws.close(1011); }
   });
