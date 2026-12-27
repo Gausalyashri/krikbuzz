@@ -23,11 +23,34 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   for (const s of SCHEMA) await db.query(s);
   const vapidKeys = vapid?.publicKey && vapid?.privateKey ? vapid : webpush.generateVAPIDKeys();
   webpush.setVapidDetails(vapid?.subject || 'mailto:admin@krikbuzz.live', vapidKeys.publicKey, vapidKeys.privateKey);
-  if (admin?.email && admin?.password) await db.query(
-    "INSERT INTO users(email,name,hash,role) VALUES($1,'Admin',$2,'admin') ON CONFLICT(email) DO UPDATE SET hash=$2,role='admin'",
-    [admin.email.toLowerCase(), await bcrypt.hash(admin.password, 10)]);
-  const rows = async (q, p) => (await db.query(q, p)).rows;
-  const last = async () => (await rows('SELECT data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 1', [M]))[0]?.data;
+  const rows = async (q, p, conn = db) => (await conn.query(q, p)).rows;
+  const last = async (conn = db) => (await rows('SELECT data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 1', [M], conn))[0]?.data;
+  async function tx(fn) {
+    const client = typeof db.connect === 'function' ? await db.connect() : db;
+    try {
+      await client.query('BEGIN');
+      const out = await fn(client);
+      await client.query('COMMIT');
+      return out;
+    } catch (e) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw e;
+    } finally {
+      if (client !== db && typeof client.release === 'function') client.release();
+    }
+  }
+  if (admin?.email && admin?.password) {
+    const adminEmail = admin.email.toLowerCase();
+    const [existing] = await rows('SELECT id,role FROM users WHERE email=$1', [adminEmail]);
+    if (existing && existing.role !== 'admin') {
+      console.warn('Skipping admin bootstrap: email belongs to an existing non-admin user');
+    } else if (!existing) {
+      await db.query(
+        "INSERT INTO users(email,name,hash,role) VALUES($1,'Admin',$2,'admin') ON CONFLICT(email) DO NOTHING",
+        [adminEmail, await bcrypt.hash(admin.password, 10)]
+      );
+    }
+  }
   const since = async seq => {
     const s = Math.max(0, Number(seq) || 0);
     if (s === 0) return (await rows('SELECT data FROM (SELECT seq,data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 300) t ORDER BY seq ASC', [M])).map(r => r.data);
@@ -74,22 +97,26 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     }
   };
   if (sub) { await sub.subscribe('live'); sub.on('message', (_, raw) => deliver(raw)); }
-  const publish = m => {
+  const publish = async m => {
     const raw = JSON.stringify(m);
     if (!redis) return deliver(raw);
-    return redis.publish('live', raw).catch(e => {
-      console.error('Redis publish failed:', e.message);
-    });
+    try {
+      await redis.publish('live', raw);
+    } catch (e) {
+      console.error('Redis publish failed, falling back to local delivery:', e.message);
+      deliver(raw);
+    }
   };
 
   wss.on('connection', async (ws, req) => {
     const u = new URL(req.url, 'http://x');
     if (u.searchParams.get('matchId') !== M) return ws.close(1008, 'unknown match');
+    if (u.searchParams.has('token')) return ws.close(1008, 'token not allowed in URL');
     const rawSince = u.searchParams.get('since');
     if (rawSince !== null && rawSince !== '' && (!/^\d+$/.test(rawSince) || !Number.isSafeInteger(Number(rawSince)))) {
       return ws.close(1008, 'invalid since cursor');
     }
-    const token = u.searchParams.get('token') || (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
     if (token) {
       try { ws.user = jwt.verify(token, secret); }
       catch { return ws.close(1008, 'invalid token'); }
@@ -129,37 +156,34 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   let stopped = false;
   async function bowl() {
     if (stopped) return null;
-    const prev = await last();
-    let g = prev?.game || 1, inn = prev?.innings || 1;
-    if (prev?.score.done) { if (inn === 1) inn = 2; else { g++; inn = 1; } }
-    const q = 'SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=$3 ORDER BY seq';
-    const balls = (await rows(q, [M, g, inn])).map(r => r.data);
-    const target = inn === 2 ? game.card((await rows(q, [M, g, 1])).map(r => r.data), 1).runs + 1 : null;
-    const b = { type: 'ball', seq: (prev?.seq || 0) + 1, game: g, innings: inn, ...game.nextBall(balls, inn, Math.random, target), at: Date.now() };
-    const all = [...balls, b];
-    b.score = game.card(all, inn, target);
-    const settle = b.score.done || (!b.extra && b.score.legal % 6 === 0);
-    await db.query('BEGIN');
-    try {
-      await db.query('INSERT INTO balls VALUES($1,$2,$3,$4,$5,$6)', [M, b.seq, g, inn, b.over, JSON.stringify(b)]);
-      if (settle) {
-        const actual = game.bucketOf(all.filter(x => x.over === b.over).reduce((n, x) => n + x.runs, 0));
-        await db.query('UPDATE predictions SET points=CASE WHEN bucket=$5 THEN 10 WHEN abs(bucket-$5)=1 THEN 3 ELSE 0 END WHERE match_id=$1 AND game=$2 AND innings=$3 AND over_no=$4 AND points IS NULL', [M, g, inn, b.over, actual]);
+    const { b, settle } = await tx(async c => {
+      await c.query('SELECT pg_advisory_xact_lock(1001)');
+      const prev = await last(c);
+      let g = prev?.game || 1, inn = prev?.innings || 1;
+      if (prev?.score.done) { if (inn === 1) inn = 2; else { g++; inn = 1; } }
+      const q = 'SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=$3 ORDER BY seq';
+      const balls = (await rows(q, [M, g, inn], c)).map(r => r.data);
+      const target = inn === 2 ? game.card((await rows(q, [M, g, 1], c)).map(r => r.data), 1).runs + 1 : null;
+      const ball = { type: 'ball', seq: (prev?.seq || 0) + 1, game: g, innings: inn, ...game.nextBall(balls, inn, Math.random, target), at: Date.now() };
+      const all = [...balls, ball];
+      ball.score = game.card(all, inn, target);
+      const isSettle = ball.score.done || (!ball.extra && ball.score.legal % 6 === 0);
+      await c.query('INSERT INTO balls VALUES($1,$2,$3,$4,$5,$6)', [M, ball.seq, g, inn, ball.over, JSON.stringify(ball)]);
+      if (isSettle) {
+        const actual = game.bucketOf(all.filter(x => x.over === ball.over).reduce((n, x) => n + x.runs, 0));
+        await c.query('UPDATE predictions SET points=CASE WHEN bucket=$5 THEN 10 WHEN abs(bucket-$5)=1 THEN 3 ELSE 0 END WHERE match_id=$1 AND game=$2 AND innings=$3 AND over_no=$4 AND points IS NULL', [M, g, inn, ball.over, actual]);
       }
-      await db.query('COMMIT');
-    } catch (e) {
-      await db.query('ROLLBACK').catch(() => {});
-      throw e;
-    }
-    publish(b);
-    if (settle) publish({ type: 'leaderboard' });
+      return { b: ball, settle: isSettle };
+    });
+    await publish(b);
+    if (settle) await publish({ type: 'leaderboard' });
     // AI & Web Push run after the ball is already out, so they can never delay the feed.
-    ai.commentary(b).then(async text => { await patch(b.seq, { commentary: text }); publish({ type: 'commentary', seq: b.seq, text }); }).catch(console.error);
+    ai.commentary(b).then(async text => { await patch(b.seq, { commentary: text }); await publish({ type: 'commentary', seq: b.seq, text }); }).catch(console.error);
     if (b.wicket) sendWicketPush(b).catch(console.error);
     if (b.score.done) ai.summary(b.score).then(async s => {
       const payload = { ...s, seq: b.seq, game: b.game, innings: b.innings };
       await patch(b.seq, { summary: payload });
-      publish({ type: 'summary', ...payload });
+      await publish({ type: 'summary', ...payload });
     }).catch(console.error);
     return b;
   }
@@ -183,10 +207,16 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   const step = () => (chain = chain.catch(() => {}).then(async () => {
     if (stopped) return null;
     if (!redis) return bowl();
-    const ok = await redis.set('sim:step', me, 'PX', 2000, 'NX');
+    const ok = await redis.set('sim:step', me, 'PX', 10000, 'NX');
     if (!ok) throw fail(409, 'Simulation step already in progress');
+    const keepalive = setInterval(() => {
+      redis.eval(RENEW_LOCK, 1, 'sim:step', me, 10000).catch(() => {});
+    }, 3000);
     try { return await bowl(); }
-    finally { await redis.eval(RELEASE_LOCK, 1, 'sim:step', me).catch(() => {}); }
+    finally {
+      clearInterval(keepalive);
+      await redis.eval(RELEASE_LOCK, 1, 'sim:step', me).catch(() => {});
+    }
   }));
   let busy = false;
   const timer = tickMs && setInterval(async () => {
@@ -222,8 +252,8 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   });
   app.get('/api/push/public-key', (_, res) => res.json({ publicKey: vapidKeys.publicKey }));
   const b64url = v => typeof v === 'string' && /^[A-Za-z0-9\-_]+=*$/.test(v) && v.length >= 16 && v.length <= 200;
-  app.post('/api/push/subscribe', h(async (req, res) => {
-    await limit('push:' + req.ip, 10, 60000);
+  app.post('/api/push/subscribe', auth(), h(async (req, res) => {
+    await limit('push:' + req.user.id, 10, 60000);
     const { endpoint, keys } = req.body || {};
     let parsed;
     try { parsed = new URL(endpoint); } catch { throw fail(400, 'Invalid push subscription'); }
@@ -263,11 +293,14 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   app.post('/api/matches/:id/predictions', auth(), h(async (req, res) => {
     const { innings, over, bucket } = req.body, i = BUCKETS.indexOf(bucket);
     if (i < 0) throw fail(400, 'Bucket must be 0-5, 6-10 or 11+');
-    const open = game.openOver(await last());
-    if (!open) throw fail(409, 'Final over in progress. Next innings opens when it finishes.');
-    if (innings !== open.innings || over !== open.over) throw fail(409, `Locked. Open now: innings ${open.innings}, over ${open.over}`);
-    const out = await rows('INSERT INTO predictions(match_id,game,innings,over_no,user_id,bucket) SELECT $1,$2::int,$3::int,$4::int,$5::int,$6::int WHERE NOT EXISTS (SELECT 1 FROM balls WHERE match_id=$1 AND game=$2::int AND innings=$3::int AND over_no=$4::int) ON CONFLICT DO NOTHING RETURNING user_id', [M, open.game, innings, over, req.user.id, i]);
-    if (!out.length) throw fail(409, 'Already predicted, or the over has started');
+    await tx(async c => {
+      await c.query('SELECT pg_advisory_xact_lock(1001)');
+      const open = game.openOver(await last(c));
+      if (!open) throw fail(409, 'Final over in progress. Next innings opens when it finishes.');
+      if (innings !== open.innings || over !== open.over) throw fail(409, `Locked. Open now: innings ${open.innings}, over ${open.over}`);
+      const out = await rows('INSERT INTO predictions(match_id,game,innings,over_no,user_id,bucket) SELECT $1,$2::int,$3::int,$4::int,$5::int,$6::int WHERE NOT EXISTS (SELECT 1 FROM balls WHERE match_id=$1 AND game=$2::int AND innings=$3::int AND over_no=$4::int) ON CONFLICT DO NOTHING RETURNING user_id', [M, open.game, innings, over, req.user.id, i], c);
+      if (!out.length) throw fail(409, 'Already predicted, or the over has started');
+    });
     res.status(201); return { innings, over, bucket };
   }));
   app.get('/api/matches/:id/leaderboard', h(async () => ({ leaderboard: await rows('SELECT u.id AS "userId",u.name,COALESCE(sum(p.points),0)::int AS points,COALESCE(sum(CASE WHEN p.points=10 THEN 1 ELSE 0 END),0)::int AS correct FROM predictions p JOIN users u ON u.id=p.user_id WHERE p.match_id=$1 GROUP BY u.id,u.name ORDER BY points DESC,correct DESC,u.name LIMIT 20', [M]) })));

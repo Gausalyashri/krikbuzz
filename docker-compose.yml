@@ -2,23 +2,25 @@
 x-app: &app
   build: .
   restart: unless-stopped
-  depends_on: {db: {condition: service_healthy}, redis: {condition: service_started}}
+  depends_on: {db: {condition: service_healthy}, redis: {condition: service_healthy}}
   environment:
-    DATABASE_URL: postgres://postgres:postgres@db/postgres
+    DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@db/postgres
     REDIS_URL: redis://redis:6379
     JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in .env}
-    ADMIN_EMAIL: ${ADMIN_EMAIL}
-    ADMIN_PASSWORD: ${ADMIN_PASSWORD}
-    LLM_API_KEY: ${LLM_API_KEY}
-    VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:-}
-    VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:-}
+    ADMIN_EMAIL: ${ADMIN_EMAIL:?set ADMIN_EMAIL in .env}
+    ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
+    LLM_API_KEY: ${LLM_API_KEY:-}
+    VAPID_PUBLIC_KEY: ${VAPID_PUBLIC_KEY:?set VAPID_PUBLIC_KEY in .env}
+    VAPID_PRIVATE_KEY: ${VAPID_PRIVATE_KEY:?set VAPID_PRIVATE_KEY in .env}
 services:
   app1: {<<: *app, ports: ["3000:3000"]}
   app2: {<<: *app, ports: ["3001:3000"]}
-  redis: {image: redis:7-alpine}
+  redis:
+    image: redis:7-alpine
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 3s, retries: 20}
   db:
     image: postgres:16-alpine
-    environment: {POSTGRES_PASSWORD: postgres}
+    environment: {POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}}
     volumes: [pg:/var/lib/postgresql/data]
     healthcheck: {test: ["CMD-SHELL","pg_isready -U postgres"], interval: 3s, retries: 20}
 volumes: {pg: {}}

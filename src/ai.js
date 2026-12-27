@@ -23,6 +23,7 @@ export async function llm(system, user) {
 
 const OUTCOMES = /\b(wicket|wickets|out|six|four|boundary|wide|no[- ]ball|dot)\b/gi;
 const INITIAL_NAME = /\b[A-Z]\.\s?[A-Z][a-z]+\b/g;
+const FULL_NAME = /\b[A-Z][a-z]{2,}\s+[A-Z][a-z]{2,}\b/g;
 const normNum = n => n.endsWith('.0') ? n.slice(0, -2) : n;
 
 function eventSupported(evt, fLow) {
@@ -50,6 +51,7 @@ export function grounded(text, facts) {
   if (!nums(text).every(n => fNums.has(n))) return false;
   if (!(text.toLowerCase().match(OUTCOMES) || []).every(e => eventSupported(e, fLow))) return false;
   if (!(text.match(INITIAL_NAME) || []).every(n => facts.includes(n))) return false;
+  if (!(text.match(FULL_NAME) || []).every(n => fLow.includes(n.toLowerCase()))) return false;
   return SURNAMES.every(s => !new RegExp(`\\b${s}\\b`, 'i').test(text) || new RegExp(`\\b${s}\\b`, 'i').test(fLow));
 }
 

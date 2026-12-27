@@ -72,9 +72,10 @@ test('contract', async () => {
   const pk = await call('/push/public-key');
   assert.equal(pk[0], 200);
   assert.ok(pk[1].publicKey.length > 20);
-  assert.equal((await call('/push/subscribe', { endpoint: 'invalid' }))[0], 400);
-  assert.equal((await call('/push/subscribe', { endpoint: 'http://push.example/sub/1', keys: { p256dh: 'k'.repeat(24), auth: 'a'.repeat(24) } }))[0], 400);
-  assert.equal((await call('/push/subscribe', { endpoint: 'https://push.example/sub/1', keys: { p256dh: 'k'.repeat(24), auth: 'a'.repeat(24) } }))[0], 201);
+  assert.equal((await call('/push/subscribe', { endpoint: 'https://push.example/sub/1', keys: { p256dh: 'k'.repeat(24), auth: 'a'.repeat(24) } }))[0], 401);
+  assert.equal((await call('/push/subscribe', { endpoint: 'invalid' }, fan))[0], 400);
+  assert.equal((await call('/push/subscribe', { endpoint: 'http://push.example/sub/1', keys: { p256dh: 'k'.repeat(24), auth: 'a'.repeat(24) } }, fan))[0], 400);
+  assert.equal((await call('/push/subscribe', { endpoint: 'https://push.example/sub/1', keys: { p256dh: 'k'.repeat(24), auth: 'a'.repeat(24) } }, fan))[0], 201);
   ws.close(); await app.close();
 });
 
@@ -423,4 +424,80 @@ test('targeted regressions: openOver final-over, grounded paraphrases, summary m
     const res = await fetch(`http://${base}${asset}`);
     assert.equal(res.status, 200, `expected 200 for ${asset}`);
   }
+});
+
+test('deployment fixes: pg.Pool tx client reuse, safe admin bootstrap, Redis publish fallback, and full-name grounding', async t => {
+  // 1. Unsupported full player name rejected by grounded()
+  assert.equal(grounded('Virat Kohli launches W. Frost for six!', 'K. Verma launches W. Frost for six!'), false);
+
+  // 2. Existing fan sharing ADMIN_EMAIL is NOT promoted on startup
+  const dbAdmin = new PGlite();
+  const app1 = await createServer({ db: dbAdmin, secret: 's', tickMs: 0 });
+  await new Promise(r => app1.server.listen(0, r));
+  const base1 = `127.0.0.1:${app1.server.address().port}`;
+  await fetch(`http://${base1}/api/auth/signup`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'target@x.in', password: 'fanpassword', name: 'RealFan' })
+  });
+  await app1.close();
+
+  const app2 = await createServer({ db: dbAdmin, secret: 's', tickMs: 0, admin: { email: 'target@x.in', password: 'adminpassword' } });
+  t.after(() => app2.close({ closeDb: true }));
+  await new Promise(r => app2.server.listen(0, r));
+  const base2 = `127.0.0.1:${app2.server.address().port}`;
+  const fanLogin = await (await fetch(`http://${base2}/api/auth/login`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'target@x.in', password: 'fanpassword' })
+  })).json();
+  assert.equal(fanLogin.user.role, 'fan');
+  const adminAttempt = await fetch(`http://${base2}/api/auth/login`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ email: 'target@x.in', password: 'adminpassword' })
+  });
+  assert.equal(adminAttempt.status, 401);
+
+  // 3. pg.Pool-style connect() executes BEGIN..COMMIT on one dedicated client & releases it; Redis publish failure still delivers locally
+  const inner = new PGlite();
+  let connects = 0, releases = 0;
+  const txLogs = [];
+  const poolWrapper = {
+    query: (q, p) => inner.query(q, p),
+    async connect() {
+      const id = ++connects;
+      return {
+        async query(q, p) {
+          if (/^(BEGIN|COMMIT|ROLLBACK)/.test(q) || /INSERT INTO balls/.test(q)) txLogs.push([id, q.split(' ')[0]]);
+          return inner.query(q, p);
+        },
+        release() { releases++; }
+      };
+    },
+    close: () => inner.close()
+  };
+  const flakyRedis = {
+    on() {},
+    async subscribe() {},
+    async quit() {},
+    async publish() { throw new Error('redis publish down'); },
+    async set() { return 'OK'; },
+    async eval() { return 1; },
+    multi() {
+      const m = { zremrangebyscore: () => m, zadd: () => m, zcard: () => m, pexpire: () => m, async exec() { return [[null, 0], [null, 1], [null, 1], [null, 1]]; } };
+      return m;
+    }
+  };
+  const appPool = await createServer({ db: poolWrapper, redis: flakyRedis, sub: flakyRedis, secret: 's', tickMs: 0 });
+  t.after(() => appPool.close({ closeDb: true }));
+  await new Promise(r => appPool.server.listen(0, r));
+  const ws = new WebSocket(`ws://127.0.0.1:${appPool.server.address().port}/ws?matchId=demo&since=0`);
+  t.after(() => ws.close());
+  const received = [];
+  ws.on('message', d => { const m = JSON.parse(d); if (m.type === 'ball') received.push(m.seq); });
+  await new Promise(r => ws.on('open', r));
+  await appPool.step();
+  await waitFor(() => received.length === 1, 3000, 'expected local fallback ball delivery');
+  assert.deepEqual(received, [1]);
+  assert.equal(connects, 1);
+  assert.equal(releases, 1);
+  assert.deepEqual(txLogs, [[1, 'BEGIN'], [1, 'INSERT'], [1, 'COMMIT']]);
 });

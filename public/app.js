@@ -203,7 +203,7 @@ $('#bell').onclick = async () => {
   if (perm !== 'granted') return ($('#bell').textContent = '🔕');
   try {
     const reg = await navigator.serviceWorker?.ready;
-    if (reg?.pushManager) {
+    if (reg?.pushManager && user) {
       const { publicKey } = await api('/api/push/public-key');
       const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(publicKey) });
       await api('/api/push/subscribe', sub.toJSON());

@@ -33,7 +33,7 @@ export function card(balls, inn, target = null) {
       if (b.dismissal !== 'run_out') w.w++;
       s.out = true;
       crease[0] = next++;
-    } else if (bBat % 2 || (extra === 'wd' && (bRuns - 1) % 2 === 1)) crease.reverse();
+    } else if (bBat % 2 || (extra && (bRuns - 1) % 2 === 1)) crease.reverse();
     if (!extra && legal % 6 === 0) crease.reverse();
   }
   const done = wickets >= 10 || legal >= 120 || (target !== null && runs >= target);
