@@ -86,33 +86,51 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     return recentChat;
   };
   const hydrateFromDb = async (conn = db) => {
-    const latest = await last(conn);
-    if (!latest) {
+    const [latestMeta] = await rows('SELECT seq FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 1', [M], conn);
+    if (!latestMeta) {
       cachedLast = null; cachedLastSeq = 0; curGame = 0; curInn = 0; innBalls = [];
       firstInnGame = 0; firstInnCard = null; gameFirstSeq = 0; gameFirstSeqFor = 0; recentBalls = [];
       return null;
     }
-    if (latest.seq === cachedLastSeq) return cachedLast;
-    const q = 'SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=$3 ORDER BY seq';
-    innBalls = (await rows(q, [M, latest.game, latest.innings], conn)).map(r => r.data);
-    curGame = latest.game; curInn = latest.innings;
-    if (latest.innings === 1) {
-      firstInnGame = latest.game;
-      firstInnCard = latest.score;
-    } else if (firstInnGame !== latest.game || !firstInnCard) {
-      const r1 = (await rows(q, [M, latest.game, 1], conn)).map(r => r.data);
-      firstInnGame = latest.game;
-      firstInnCard = r1.length ? game.card(r1, 1) : null;
-    }
-    const [s] = await rows('SELECT min(seq) AS first FROM balls WHERE match_id=$1 AND game=$2', [M, latest.game], conn);
-    gameFirstSeqFor = latest.game;
-    gameFirstSeq = s?.first || latest.seq;
-    if (!recentBalls.length || recentBalls[recentBalls.length - 1].seq < latest.seq - 300) {
+    const dbSeq = latestMeta.seq;
+    if (dbSeq === cachedLastSeq && cachedLast) return cachedLast;
+    if (!recentBalls.length || recentBalls[recentBalls.length - 1].seq < dbSeq - 300) {
       recentBalls = (await rows('SELECT data FROM (SELECT seq,data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 300) t ORDER BY seq ASC', [M], conn)).map(r => r.data);
     } else {
       const after = (await rows('SELECT data FROM balls WHERE match_id=$1 AND seq>$2 ORDER BY seq LIMIT 300', [M, recentBalls[recentBalls.length - 1].seq], conn)).map(r => r.data);
       for (const b of after) recentBalls.push(b);
       if (recentBalls.length > 300) recentBalls = recentBalls.slice(-300);
+    }
+    const latest = recentBalls[recentBalls.length - 1];
+    if (!latest) return null;
+    const windowTruncated = recentBalls.length === 300;
+    const q = 'SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=$3 ORDER BY seq';
+    const hasFullGame = !windowTruncated || recentBalls[0].game < latest.game;
+    const hasFullInn = hasFullGame || (recentBalls[0].game === latest.game && recentBalls[0].innings < latest.innings);
+    if (hasFullInn) {
+      innBalls = recentBalls.filter(b => b.game === latest.game && b.innings === latest.innings);
+    } else {
+      innBalls = (await rows(q, [M, latest.game, latest.innings], conn)).map(r => r.data);
+    }
+    curGame = latest.game; curInn = latest.innings;
+    if (latest.innings === 1) {
+      firstInnGame = latest.game;
+      firstInnCard = latest.score;
+    } else if (firstInnGame !== latest.game || !firstInnCard) {
+      const r1 = hasFullGame
+        ? recentBalls.filter(b => b.game === latest.game && b.innings === 1)
+        : (await rows(q, [M, latest.game, 1], conn)).map(r => r.data);
+      firstInnGame = latest.game;
+      firstInnCard = r1.length ? game.card(r1, 1) : null;
+    }
+    if (hasFullGame) {
+      const firstOfGame = recentBalls.find(b => b.game === latest.game);
+      gameFirstSeqFor = latest.game;
+      gameFirstSeq = firstOfGame?.seq || latest.seq;
+    } else {
+      const [s] = await rows('SELECT min(seq) AS first FROM balls WHERE match_id=$1 AND game=$2', [M, latest.game], conn);
+      gameFirstSeqFor = latest.game;
+      gameFirstSeq = s?.first || latest.seq;
     }
     cachedLast = latest;
     cachedLastSeq = latest.seq;
@@ -376,7 +394,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     const email = str(req.body.email, 5, 100, 'email').toLowerCase();
     if (!/^\S+@\S+\.\S+$/.test(email)) throw fail(400, 'Enter a valid email');
     const hash = await bcrypt.hash(str(req.body.password, 6, 72, 'password'), 10);
-    const [u] = await rows("INSERT INTO users(email,name,hash,role) VALUES($1,$2,$3,'fan') ON CONFLICT DO NOTHING RETURNING *", [email, str(req.body.name, 1, 30, 'name'), hash]);
+    const [u] = await rows("INSERT INTO users(email,name,hash,role) VALUES($1,$2,$3,'fan') ON CONFLICT DO NOTHING RETURNING id,email,name,role", [email, str(req.body.name, 1, 30, 'name'), hash]);
     if (!u) throw fail(409, 'That email already has an account');
     res.status(201); return session(u);
   }));
@@ -384,7 +402,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     await limit('auth:' + req.ip, 20, 60000);
     const email = str(req.body.email, 5, 100, 'email').toLowerCase();
     const password = str(req.body.password, 1, 72, 'password');
-    const [u] = await rows('SELECT * FROM users WHERE email=$1', [email]);
+    const [u] = await rows('SELECT id,email,name,hash,role FROM users WHERE email=$1', [email]);
     if (!u || !await bcrypt.compare(password, u.hash)) throw fail(401, 'Wrong email or password');
     return session(u);
   }));
@@ -402,7 +420,10 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     if (i < 0) throw fail(400, 'Bucket must be 0-5, 6-10 or 11+');
     await tx(async c => {
       await c.query('SELECT pg_advisory_xact_lock(1001)');
-      const open = game.openOver(await last(c));
+      const [latestMeta] = await rows('SELECT seq FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 1', [M], c);
+      const dbSeq = latestMeta?.seq || 0;
+      const latestBall = dbSeq === cachedLastSeq ? cachedLast : await last(c);
+      const open = game.openOver(latestBall);
       if (!open) throw fail(409, 'Final over in progress. Next innings opens when it finishes.');
       if (innings !== open.innings || over !== open.over) throw fail(409, `Locked. Open now: innings ${open.innings}, over ${open.over}`);
       const out = await rows('INSERT INTO predictions(match_id,game,innings,over_no,user_id,bucket) SELECT $1,$2::int,$3::int,$4::int,$5::int,$6::int WHERE NOT EXISTS (SELECT 1 FROM balls WHERE match_id=$1 AND game=$2::int AND innings=$3::int AND over_no=$4::int) ON CONFLICT DO NOTHING RETURNING user_id', [M, open.game, innings, over, req.user.id, i], c);
