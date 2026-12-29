@@ -51,8 +51,80 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
       );
     }
   }
-  const since = async seq => {
+  // In-memory write-through hot cache to minimize Postgres network transfer.
+  let cachedLast = null;
+  let cachedLastSeq = 0;
+  let curGame = 0, curInn = 0, innBalls = [];
+  let firstInnGame = 0, firstInnCard = null;
+  let gameFirstSeq = 0, gameFirstSeqFor = 0;
+  let recentBalls = []; // last 300 balls in ascending seq order
+  let recentChat = null; // last 30 chat messages in ascending order
+  let cachedBoard = null, cachedBoardAt = 0;
+  let cachedSubs = null;
+
+  const trackBall = b => {
+    if (!b || !Number.isInteger(b.seq)) return;
+    if (b.seq <= cachedLastSeq) return;
+    cachedLast = b;
+    cachedLastSeq = b.seq;
+    if (b.game !== gameFirstSeqFor) { gameFirstSeqFor = b.game; gameFirstSeq = b.seq; }
+    if (b.game !== curGame || b.innings !== curInn) { curGame = b.game; curInn = b.innings; innBalls = [b]; }
+    else innBalls.push(b);
+    if (b.innings === 1) { firstInnGame = b.game; firstInnCard = b.score; }
+    recentBalls.push(b);
+    if (recentBalls.length > 300) recentBalls.shift();
+  };
+  const patchCache = (seq, extra) => {
+    const b = recentBalls.find(x => x.seq === seq);
+    if (b) Object.assign(b, extra);
+    if (cachedLast?.seq === seq) Object.assign(cachedLast, extra);
+  };
+  const loadRecentChat = async () => {
+    if (recentChat !== null) return recentChat;
+    const chat = await rows('SELECT name,text FROM chat WHERE match_id=$1 ORDER BY id DESC LIMIT 30', [M]);
+    recentChat = chat.reverse();
+    return recentChat;
+  };
+  const hydrateFromDb = async (conn = db) => {
+    const latest = await last(conn);
+    if (!latest) {
+      cachedLast = null; cachedLastSeq = 0; curGame = 0; curInn = 0; innBalls = [];
+      firstInnGame = 0; firstInnCard = null; gameFirstSeq = 0; gameFirstSeqFor = 0; recentBalls = [];
+      return null;
+    }
+    if (latest.seq === cachedLastSeq) return cachedLast;
+    const q = 'SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=$3 ORDER BY seq';
+    innBalls = (await rows(q, [M, latest.game, latest.innings], conn)).map(r => r.data);
+    curGame = latest.game; curInn = latest.innings;
+    if (latest.innings === 1) {
+      firstInnGame = latest.game;
+      firstInnCard = latest.score;
+    } else if (firstInnGame !== latest.game || !firstInnCard) {
+      const r1 = (await rows(q, [M, latest.game, 1], conn)).map(r => r.data);
+      firstInnGame = latest.game;
+      firstInnCard = r1.length ? game.card(r1, 1) : null;
+    }
+    const [s] = await rows('SELECT min(seq) AS first FROM balls WHERE match_id=$1 AND game=$2', [M, latest.game], conn);
+    gameFirstSeqFor = latest.game;
+    gameFirstSeq = s?.first || latest.seq;
+    if (!recentBalls.length || recentBalls[recentBalls.length - 1].seq < latest.seq - 300) {
+      recentBalls = (await rows('SELECT data FROM (SELECT seq,data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 300) t ORDER BY seq ASC', [M], conn)).map(r => r.data);
+    } else {
+      const after = (await rows('SELECT data FROM balls WHERE match_id=$1 AND seq>$2 ORDER BY seq LIMIT 300', [M, recentBalls[recentBalls.length - 1].seq], conn)).map(r => r.data);
+      for (const b of after) recentBalls.push(b);
+      if (recentBalls.length > 300) recentBalls = recentBalls.slice(-300);
+    }
+    cachedLast = latest;
+    cachedLastSeq = latest.seq;
+    return cachedLast;
+  };
+  await hydrateFromDb();
+
+  const since = async (seq, skipCache = false) => {
     const s = Math.max(0, Number(seq) || 0);
+    if (!skipCache && recentBalls.length && (s === 0 || (s >= recentBalls[0].seq - 1 && s <= cachedLastSeq))) {
+      return s === 0 ? recentBalls : recentBalls.filter(b => b.seq > s);
+    }
     if (s === 0) return (await rows('SELECT data FROM (SELECT seq,data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 300) t ORDER BY seq ASC', [M])).map(r => r.data);
     return (await rows('SELECT data FROM balls WHERE match_id=$1 AND seq>$2 ORDER BY seq LIMIT 300', [M, s])).map(r => r.data);
   };
@@ -85,10 +157,22 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   sub?.on?.('error', e => console.error('Redis sub error:', e.message));
 
   const app = express(), server = http.createServer(app), wss = new WebSocketServer({ server, path: '/ws' });
-  let lastDeliveredSeq = 0;
+  let lastDeliveredSeq = cachedLastSeq;
   const deliver = raw => {
     const m = JSON.parse(raw);
-    if (m.type === 'ball' && Number.isInteger(m.seq)) lastDeliveredSeq = Math.max(lastDeliveredSeq, m.seq);
+    if (m.type === 'ball' && Number.isInteger(m.seq)) {
+      lastDeliveredSeq = Math.max(lastDeliveredSeq, m.seq);
+      trackBall(m);
+    } else if (m.type === 'commentary' && Number.isInteger(m.seq)) {
+      patchCache(m.seq, { commentary: m.text });
+    } else if (m.type === 'summary' && Number.isInteger(m.seq)) {
+      patchCache(m.seq, { summary: m });
+    } else if (m.type === 'leaderboard') {
+      cachedBoard = null;
+    } else if (m.type === 'chat' && recentChat !== null) {
+      recentChat.push({ name: m.name, text: m.text });
+      if (recentChat.length > 30) recentChat.shift();
+    }
     for (const ws of wss.clients) {
       if (ws.readyState !== 1 || ws.matchId !== M) continue;
       if (ws.bufferedAmount > 1e6) ws.terminate(); // slow client reconnects and replays
@@ -106,7 +190,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     sub.on('ready', async () => {
       if (!subInitialized || stopped) return;
       try {
-        for (const b of await since(lastDeliveredSeq)) deliver(JSON.stringify(b));
+        for (const b of await since(lastDeliveredSeq, true)) deliver(JSON.stringify(b));
       } catch (e) { console.error('Redis reconnect catch-up error:', e.message); }
     });
   }
@@ -167,6 +251,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   const beat = setInterval(() => wss.clients.forEach(ws => { if (!ws.alive) return ws.terminate(); ws.alive = false; ws.ping(); }), 30000);
 
   async function patch(seq, extra) {
+    patchCache(seq, extra);
     await db.query('UPDATE balls SET data=data || $3::jsonb WHERE match_id=$1 AND seq=$2', [M, seq, JSON.stringify(extra)]);
   }
   let stopped = false;
@@ -174,12 +259,13 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     if (stopped) return null;
     const { b, settle } = await tx(async c => {
       await c.query('SELECT pg_advisory_xact_lock(1001)');
-      const prev = await last(c);
+      const [latestMeta] = await rows('SELECT seq FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 1', [M], c);
+      const dbSeq = latestMeta?.seq || 0;
+      const prev = dbSeq === cachedLastSeq ? cachedLast : await hydrateFromDb(c);
       let g = prev?.game || 1, inn = prev?.innings || 1;
       if (prev?.score.done) { if (inn === 1) inn = 2; else { g++; inn = 1; } }
-      const q = 'SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=$3 ORDER BY seq';
-      const balls = (await rows(q, [M, g, inn], c)).map(r => r.data);
-      const target = inn === 2 ? game.card((await rows(q, [M, g, 1], c)).map(r => r.data), 1).runs + 1 : null;
+      const balls = (g === curGame && inn === curInn) ? innBalls : [];
+      const target = inn === 2 ? (firstInnGame === g && firstInnCard ? firstInnCard.runs + 1 : game.card((await rows('SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=1 ORDER BY seq', [M, g], c)).map(r => r.data), 1).runs + 1) : null;
       const ball = { type: 'ball', seq: (prev?.seq || 0) + 1, game: g, innings: inn, ...game.nextBall(balls, inn, Math.random, target), at: Date.now() };
       const all = [...balls, ball];
       ball.score = game.card(all, inn, target);
@@ -191,6 +277,8 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
       }
       return { b: ball, settle: isSettle };
     });
+    trackBall(b);
+    if (settle) cachedBoard = null;
     await publish(b);
     if (settle) await publish({ type: 'leaderboard' });
     // AI & Web Push run after the ball is already out, so they can never delay the feed.
@@ -204,11 +292,14 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     return b;
   }
   async function sendWicketPush(b) {
-    const subs = await rows('SELECT endpoint,keys FROM push_subscriptions');
-    if (!subs.length) return;
+    if (cachedSubs === null) cachedSubs = await rows('SELECT endpoint,keys FROM push_subscriptions');
+    if (!cachedSubs.length) return;
     const payload = JSON.stringify({ title: 'Wicket!', body: `${b.batter} is out! ${b.score.team} ${b.score.runs}/${b.score.wickets} (${b.score.overs} ov)` });
-    await Promise.allSettled(subs.map(s => webpush.sendNotification({ endpoint: s.endpoint, keys: s.keys }, payload).catch(async err => {
-      if (err.statusCode === 404 || err.statusCode === 410) await db.query('DELETE FROM push_subscriptions WHERE endpoint=$1', [s.endpoint]);
+    await Promise.allSettled(cachedSubs.map(s => webpush.sendNotification({ endpoint: s.endpoint, keys: s.keys }, payload).catch(async err => {
+      if (err.statusCode === 404 || err.statusCode === 410) {
+        await db.query('DELETE FROM push_subscriptions WHERE endpoint=$1', [s.endpoint]);
+        cachedSubs = cachedSubs.filter(x => x.endpoint !== s.endpoint);
+      }
     })));
   }
   let chain = Promise.resolve();
@@ -277,6 +368,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
       throw fail(400, 'Invalid push subscription');
     }
     await db.query('INSERT INTO push_subscriptions(endpoint,keys,created_at) VALUES($1,$2,$3) ON CONFLICT(endpoint) DO UPDATE SET keys=$2,created_at=$3', [endpoint, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth }), Date.now()]);
+    cachedSubs = null;
     res.status(201); return { ok: true };
   }));
   app.post('/api/auth/signup', h(async (req, res) => {
@@ -300,10 +392,9 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   app.get('/api/matches', (_, res) => res.json({ matches: [info] }));
   app.param('id', (req, res, next, id) => id === M ? next() : res.status(404).json({ error: 'Match not found' }));
   app.get('/api/matches/:id', h(async () => {
-    const b = await last();
-    const [s] = await rows('SELECT min(seq) AS first FROM balls WHERE match_id=$1 AND game=$2', [M, b?.game || 1]);
-    const chat = await rows('SELECT name,text FROM chat WHERE match_id=$1 ORDER BY id DESC LIMIT 30', [M]);
-    return { match: info, since: Math.max((s.first || 1) - 1, 0), open: game.openOver(b), chat: chat.reverse() };
+    const b = cachedLast;
+    const chat = await loadRecentChat();
+    return { match: info, since: Math.max((gameFirstSeq || 1) - 1, 0), open: game.openOver(b), chat };
   }));
   app.get('/api/matches/:id/balls', h(async req => ({ balls: await since(Math.max(0, Number(req.query.since) || 0)) })));
   app.post('/api/matches/:id/predictions', auth(), h(async (req, res) => {
@@ -319,7 +410,13 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     });
     res.status(201); return { innings, over, bucket };
   }));
-  app.get('/api/matches/:id/leaderboard', h(async () => ({ leaderboard: await rows('SELECT u.id AS "userId",u.name,COALESCE(sum(p.points),0)::int AS points,COALESCE(sum(CASE WHEN p.points=10 THEN 1 ELSE 0 END),0)::int AS correct FROM predictions p JOIN users u ON u.id=p.user_id WHERE p.match_id=$1 GROUP BY u.id,u.name ORDER BY points DESC,correct DESC,u.name LIMIT 20', [M]) })));
+  app.get('/api/matches/:id/leaderboard', h(async () => {
+    if (cachedBoard && (!redis || Date.now() - cachedBoardAt < 15000)) return { leaderboard: cachedBoard };
+    const leaderboard = await rows('SELECT u.id AS "userId",u.name,COALESCE(sum(p.points),0)::int AS points,COALESCE(sum(CASE WHEN p.points=10 THEN 1 ELSE 0 END),0)::int AS correct FROM predictions p JOIN users u ON u.id=p.user_id WHERE p.match_id=$1 GROUP BY u.id,u.name ORDER BY points DESC,correct DESC,u.name LIMIT 20', [M]);
+    cachedBoard = leaderboard;
+    cachedBoardAt = Date.now();
+    return { leaderboard };
+  }));
   app.post('/api/matches/:id/chat', auth(), h(async (req, res) => {
     const text = str(req.body.text, 1, 200, 'message');
     await limit('chat:' + req.user.id, 5, 10000);
@@ -331,12 +428,8 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   }));
   app.post('/api/matches/:id/ask', auth(), h(async req => {
     await limit('ask:' + req.user.id, 10, 60000);
-    const b = await last();
-    let first = null;
-    if (b && b.innings === 2) {
-      const r1 = await rows('SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=1 ORDER BY seq', [M, b.game]);
-      if (r1.length) first = game.card(r1.map(r => r.data), 1);
-    }
+    const b = cachedLast;
+    const first = (b && b.innings === 2 && firstInnGame === b.game) ? firstInnCard : null;
     return { answer: await ai.ask(str(req.body.question, 2, 200, 'question'), b?.score, { lastBall: b, firstInnings: first }) };
   }));
   app.post('/api/matches/:id/simulate', auth('admin'), h(async () => ({ ball: await step() })));
