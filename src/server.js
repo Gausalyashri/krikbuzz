@@ -24,7 +24,64 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
   const vapidKeys = vapid?.publicKey && vapid?.privateKey ? vapid : webpush.generateVAPIDKeys();
   webpush.setVapidDetails(vapid?.subject || 'mailto:admin@krikbuzz.live', vapidKeys.publicKey, vapidKeys.privateKey);
   const rows = async (q, p, conn = db) => (await conn.query(q, p)).rows;
-  const last = async (conn = db) => (await rows('SELECT data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 1', [M], conn))[0]?.data;
+  const ensureScores = async (list, conn = db) => {
+    if (!list.length || list.every(b => b.score)) return list;
+    const byGame = new Map();
+    for (const b of list) {
+      let g = byGame.get(b.game);
+      if (!g) { g = { 1: [], 2: [] }; byGame.set(b.game, g); }
+      (g[b.innings] || []).push(b);
+    }
+    const q = 'SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=$3 ORDER BY seq';
+    for (const [gameNo, inns] of byGame) {
+      const need1 = inns[1].some(b => !b.score);
+      const need2 = inns[2].some(b => !b.score);
+      let full1 = null;
+      let target = null;
+      if (need1 || need2) {
+        const first1 = inns[1][0];
+        if (first1 && first1.over === 1 && first1.ball === 1 && !first1.extra) {
+          full1 = inns[1];
+        } else {
+          full1 = (await rows(q, [M, gameNo, 1], conn)).map(r => r.data);
+        }
+        if (full1.length) {
+          const scoreBySeq1 = new Map();
+          const acc1 = [];
+          for (const b of full1) {
+            acc1.push(b);
+            const sc = b.score || game.card(acc1, 1, null);
+            scoreBySeq1.set(b.seq, sc);
+            b.score = sc;
+          }
+          for (const b of inns[1]) if (!b.score) b.score = scoreBySeq1.get(b.seq);
+          target = full1[full1.length - 1].score.runs + 1;
+        }
+      }
+      if (need2) {
+        const first2 = inns[2][0];
+        const full2 = (first2 && first2.over === 1 && first2.ball === 1 && !first2.extra)
+          ? inns[2]
+          : (await rows(q, [M, gameNo, 2], conn)).map(r => r.data);
+        const scoreBySeq2 = new Map();
+        const acc2 = [];
+        for (const b of full2) {
+          acc2.push(b);
+          const sc = b.score || game.card(acc2, 2, target);
+          scoreBySeq2.set(b.seq, sc);
+          b.score = sc;
+        }
+        for (const b of inns[2]) if (!b.score) b.score = scoreBySeq2.get(b.seq);
+      }
+    }
+    return list;
+  };
+  const last = async (conn = db) => {
+    const d = (await rows('SELECT data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 1', [M], conn))[0]?.data;
+    if (!d || d.score) return d;
+    await ensureScores([d], conn);
+    return d;
+  };
   async function tx(fn) {
     const client = typeof db.connect === 'function' ? await db.connect() : db;
     try {
@@ -101,8 +158,10 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
       for (const b of after) recentBalls.push(b);
       if (recentBalls.length > 300) recentBalls = recentBalls.slice(-300);
     }
+    const latestRaw = recentBalls[recentBalls.length - 1];
+    if (!latestRaw) return null;
+    await ensureScores(recentBalls, conn);
     const latest = recentBalls[recentBalls.length - 1];
-    if (!latest) return null;
     const windowTruncated = recentBalls.length === 300;
     const q = 'SELECT data FROM balls WHERE match_id=$1 AND game=$2 AND innings=$3 ORDER BY seq';
     const hasFullGame = !windowTruncated || recentBalls[0].game < latest.game;
@@ -110,7 +169,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     if (hasFullInn) {
       innBalls = recentBalls.filter(b => b.game === latest.game && b.innings === latest.innings);
     } else {
-      innBalls = (await rows(q, [M, latest.game, latest.innings], conn)).map(r => r.data);
+      innBalls = await ensureScores((await rows(q, [M, latest.game, latest.innings], conn)).map(r => r.data), conn);
     }
     curGame = latest.game; curInn = latest.innings;
     if (latest.innings === 1) {
@@ -119,7 +178,7 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     } else if (firstInnGame !== latest.game || !firstInnCard) {
       const r1 = hasFullGame
         ? recentBalls.filter(b => b.game === latest.game && b.innings === 1)
-        : (await rows(q, [M, latest.game, 1], conn)).map(r => r.data);
+        : await ensureScores((await rows(q, [M, latest.game, 1], conn)).map(r => r.data), conn);
       firstInnGame = latest.game;
       firstInnCard = r1.length ? game.card(r1, 1) : null;
     }
@@ -143,8 +202,8 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
     if (!skipCache && recentBalls.length && (s === 0 || (s >= recentBalls[0].seq - 1 && s <= cachedLastSeq))) {
       return s === 0 ? recentBalls : recentBalls.filter(b => b.seq > s);
     }
-    if (s === 0) return (await rows('SELECT data FROM (SELECT seq,data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 300) t ORDER BY seq ASC', [M])).map(r => r.data);
-    return (await rows('SELECT data FROM balls WHERE match_id=$1 AND seq>$2 ORDER BY seq LIMIT 300', [M, s])).map(r => r.data);
+    if (s === 0) return ensureScores((await rows('SELECT data FROM (SELECT seq,data FROM balls WHERE match_id=$1 ORDER BY seq DESC LIMIT 300) t ORDER BY seq ASC', [M])).map(r => r.data));
+    return ensureScores((await rows('SELECT data FROM balls WHERE match_id=$1 AND seq>$2 ORDER BY seq LIMIT 300', [M, s])).map(r => r.data));
   };
 
   // Sliding-window rate limit, shared through Redis when present.
@@ -288,7 +347,8 @@ export async function createServer({ db, redis, sub, secret, tickMs = 2500, admi
       const all = [...balls, ball];
       ball.score = game.card(all, inn, target);
       const isSettle = ball.score.done || (!ball.extra && ball.score.legal % 6 === 0);
-      await c.query('INSERT INTO balls VALUES($1,$2,$3,$4,$5,$6)', [M, ball.seq, g, inn, ball.over, JSON.stringify(ball)]);
+      const { score: _omitScore, ...dbBall } = ball;
+      await c.query('INSERT INTO balls VALUES($1,$2,$3,$4,$5,$6)', [M, ball.seq, g, inn, ball.over, JSON.stringify(dbBall)]);
       if (isSettle) {
         const actual = game.bucketOf(all.filter(x => x.over === ball.over).reduce((n, x) => n + x.runs, 0));
         await c.query('UPDATE predictions SET points=CASE WHEN bucket=$5 THEN 10 WHEN abs(bucket-$5)=1 THEN 3 ELSE 0 END WHERE match_id=$1 AND game=$2 AND innings=$3 AND over_no=$4 AND points IS NULL', [M, g, inn, ball.over, actual]);
